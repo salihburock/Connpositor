@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  jvm-and-android:
+    name: Protocol, host and app
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      # Integration tests (*IT) need a running host on a Plasma desktop and skip themselves here.
+      - name: Test and build
+        run: ./gradlew --no-daemon :protocol:test :host:test :client-android:testDebugUnitTest :client-android:lintDebug :client-android:assembleDebug
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports
+          path: |
+            **/build/reports/
+            client-android/build/outputs/roborazzi/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connpositor-debug-apk
+          path: client-android/build/outputs/apk/debug/*.apk
+
+  native:
+    name: Native helpers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwayland-dev libwayland-bin \
+            libpipewire-0.3-dev libavcodec-dev libavutil-dev libswscale-dev
+      - name: Build
+        run: |
+          make -C native/input
+          make -C native/wincast

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Use as the "Command" of a Konsole profile: every Konsole tab becomes a tmux session on the
+# Connpositor socket, so the tablet can mirror it as a native terminal.
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/connpositor/tmux.conf"
+shell="${SHELL:-/bin/sh}"
+if [ -f "$conf" ]; then
+    exec tmux -L connpositor -f "$conf" new-session "$shell" -l
+fi
+exec tmux -L connpositor new-session "$shell" -l

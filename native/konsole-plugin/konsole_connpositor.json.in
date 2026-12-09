@@ -1,0 +1,7 @@
+{
+    "KPlugin": {
+        "Name": "Connpositor",
+        "Description": "Lets connpositor-host show this Konsole's sessions natively on a tablet",
+        "Version": "@KONSOLE_VERSION@"
+    }
+}

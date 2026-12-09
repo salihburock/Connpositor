@@ -1,0 +1,14 @@
+[Unit]
+Description=Connpositor host (app-aware remote desktop for a tablet)
+After=plasma-kwin_wayland.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/connpositor-host
+Restart=on-failure
+RestartSec=3
+# The JVM exits with 143 on SIGTERM (systemctl stop); that is a clean stop, not a failure.
+SuccessExitStatus=143
+
+[Install]
+WantedBy=graphical-session.target
