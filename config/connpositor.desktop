@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Connpositor
+GenericName=Remote desktop host
+Comment=Show and control this desktop from an Android device
+Exec=systemctl --user start connpositor-host.service
+Icon=connpositor
+Categories=Network;RemoteAccess;
+StartupNotify=false

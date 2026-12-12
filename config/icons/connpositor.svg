@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="12 10 84 84" width="84" height="84">
+  <!-- The Android app's icon (client-android/src/main/res/drawable/ic_launcher.xml). -->
+  <rect x="12" y="10" width="84" height="84" rx="16" fill="#1D2023"/>
+  <path fill="#3DAEE9" d="M24,30h44a4,4 0,0 1,4 4v28a4,4 0,0 1,-4 4h-44a4,4 0,0 1,-4 -4v-28a4,4 0,0 1,4 -4z"/>
+  <path fill="#1D2023" d="M26,38h40v24h-40z"/>
+  <path fill="#FCFCFC" d="M48,46h36a4,4 0,0 1,4 4v22a4,4 0,0 1,-4 4h-36a4,4 0,0 1,-4 -4v-22a4,4 0,0 1,4 -4z"/>
+  <path fill="#232627" d="M50,54h32v18h-32z"/>
+  <path fill="#11D116" d="M53,58l5,3l-5,3z"/>
+</svg>

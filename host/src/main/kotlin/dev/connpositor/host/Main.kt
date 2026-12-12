@@ -32,6 +32,7 @@ fun main(args: Array<String>) {
               --fps=60                  capture frame-rate cap
               --pairing=false           refuse pairing requests from new devices
               --discovery=false         do not announce this computer on the network (mDNS)
+              --tray=false              no icon in the system tray
               --verbose=true            debug logging
 
             Settings persist in ~/.config/connpositor/host.conf; this computer's key is host.key /
@@ -66,15 +67,24 @@ fun main(args: Array<String>) {
         .joinToString(", ") { it.hostAddress }
     val where = if (config.bind == "0.0.0.0") "[$addresses]" else config.bind
     if (config.discovery) discovery.start()
+    QtPluginBuild.watch()
     val paired = hub.trusted.all().size
     log.info(
         "ready — devices connect to $where:${config.port}; $paired paired" +
             if (config.pairing) ", new ones pair from the app (accept the notification here)" else ", pairing new devices is off",
     )
 
+    val tray = Tray(HubTray(hub) { kotlin.system.exitProcess(0) })
+    if (config.tray) {
+        hub.onStatusChanged = tray::refresh
+        tray.start()
+        hub.systemTray.ownService = { tray.busName }
+    }
+
     val done = CountDownLatch(1)
     Runtime.getRuntime().addShutdownHook(Thread {
         log.info("shutting down")
+        tray.close()
         discovery.close()
         server.close()
         hub.stop()

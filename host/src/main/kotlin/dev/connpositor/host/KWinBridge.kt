@@ -1,5 +1,11 @@
 package dev.connpositor.host
 
+import dev.connpositor.protocol.Json
+import dev.connpositor.protocol.obj
+import dev.connpositor.protocol.str
+import dev.connpositor.protocol.int
+import dev.connpositor.protocol.dbl
+import dev.connpositor.protocol.bool
 import dev.connpositor.protocol.Rect
 import org.freedesktop.dbus.annotations.DBusInterfaceName
 import org.freedesktop.dbus.connections.impl.DBusConnection
@@ -75,6 +81,8 @@ data class KWinWindow(
     val layer: Int = 0,
     /** Hidden by KWin, e.g. an auto-hiding panel that is slid away. */
     val hidden: Boolean = false,
+    /** Window operations state (keep above, fullscreen, what it allows…), see kwin-bridge.js info(). */
+    val state: Map<String, Any?> = emptyMap(),
 )
 
 interface KWinListener {
@@ -157,6 +165,20 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
         commands.add(mapOf("op" to "geometry", "id" to id, "x" to r.x, "y" to r.y, "w" to r.w, "h" to r.h))
     }
 
+    /** A window operation of KWin's menu: [prop] is keepAbove, keepBelow, fullScreen, noBorder or onAllDesktops. */
+    fun setWindowState(id: String, prop: String, value: Boolean) {
+        commands.add(mapOf("op" to "set", "id" to id, "prop" to prop, "value" to value))
+    }
+
+    fun moveToDesktop(id: String, index: Int) {
+        commands.add(mapOf("op" to "todesktop", "id" to id, "index" to index))
+    }
+
+    /** KWin's quick tiling: Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft or BottomRight. */
+    fun quickTile(id: String, mode: String) {
+        commands.add(mapOf("op" to "quicktile", "id" to id, "mode" to mode))
+    }
+
     private fun command(op: String, id: String) {
         commands.add(mapOf("op" to op, "id" to id))
     }
@@ -206,6 +228,7 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
                         shown = e["shown"] as? Boolean ?: true,
                         layer = e.int("layer"),
                         hidden = e.bool("hidden"),
+                        state = e["state"].obj(),
                     ),
                 )
             }

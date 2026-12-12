@@ -16,6 +16,10 @@
 //                                  buttons = PAD_* bits, sticks -32767..32767 (up/left negative),
 //                                  triggers 0..255
 //   pad off                        remove the game controller
+//   pen <x> <y> <pressure> <tiltx> <tilty> <flags>
+//                                  drawing-tablet pen over the screen (a display tablet, created on
+//                                  first use): pressure 0..4095, tilt -64..63 degrees, flags PEN_*
+//                                  bits; without PEN_IN the pen leaves (out of proximity)
 //   reset                          release all keys, buttons and touches; remove the game controller
 //
 // Errors are reported on stderr; stdout prints "ok" once the devices exist.
@@ -80,6 +84,87 @@ static int create(const char *name, int product, void (*configure)(int fd))
         return -1;
     }
     return fd;
+}
+
+// ---------------------------------------------------------------- drawing-tablet pen
+
+enum { PEN_IN = 1, PEN_TIP = 2, PEN_BUTTON1 = 4, PEN_BUTTON2 = 8, PEN_ERASER = 16 };
+
+static int fd_pen = -1;
+static int pen_last = 0; // flags of the last pen event sent
+
+static void abs_full(int fd, int code, int min, int max, int resolution)
+{
+    struct uinput_abs_setup a = {.code = (unsigned short)code};
+    a.absinfo.minimum = min;
+    a.absinfo.maximum = max;
+    a.absinfo.resolution = resolution;
+    if (ioctl(fd, UI_ABS_SETUP, &a) < 0)
+        fprintf(stderr, "UI_ABS_SETUP %d: %s\n", code, strerror(errno));
+}
+
+// A pen display (like a Wacom Cintiq) covering the screen: libinput sees a tablet tool, so drawing
+// applications get pressure and tilt; others get pointer motion and clicks from KWin.
+static void configure_pen(int fd)
+{
+    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    const int keys[] = {BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOUCH, BTN_STYLUS, BTN_STYLUS2};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        ioctl(fd, UI_SET_KEYBIT, keys[i]);
+    ioctl(fd, UI_SET_EVBIT, EV_ABS);
+    const int axes[] = {ABS_X, ABS_Y, ABS_PRESSURE, ABS_TILT_X, ABS_TILT_Y};
+    for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++)
+        ioctl(fd, UI_SET_ABSBIT, axes[i]);
+    // Resolutions (units per mm) are required by libinput for tablets; 10 = a 0.1 mm grid.
+    abs_full(fd, ABS_X, 0, width - 1, 10);
+    abs_full(fd, ABS_Y, 0, height - 1, 10);
+    abs_full(fd, ABS_PRESSURE, 0, 4095, 0);
+    // Tilt without a resolution: libinput reads the range as degrees (as Wacom's -64..63).
+    abs_full(fd, ABS_TILT_X, -64, 63, 0);
+    abs_full(fd, ABS_TILT_Y, -64, 63, 0);
+}
+
+static void pen_out(void)
+{
+    if (fd_pen < 0 || !(pen_last & PEN_IN))
+        return;
+    emit(fd_pen, EV_ABS, ABS_PRESSURE, 0);
+    emit(fd_pen, EV_KEY, BTN_TOUCH, 0);
+    emit(fd_pen, EV_KEY, BTN_STYLUS, 0);
+    emit(fd_pen, EV_KEY, BTN_STYLUS2, 0);
+    emit(fd_pen, EV_KEY, (pen_last & PEN_ERASER) ? BTN_TOOL_RUBBER : BTN_TOOL_PEN, 0);
+    syn(fd_pen);
+    pen_last = 0;
+}
+
+static void pen(int x, int y, int pressure, int tilt_x, int tilt_y, int flags)
+{
+    if (!(flags & PEN_IN)) {
+        pen_out();
+        return;
+    }
+    if (fd_pen < 0) {
+        fd_pen = create("Connpositor pen", 0x7004, configure_pen);
+        if (fd_pen < 0)
+            return;
+    }
+    // Turning the pen over (tip <-> eraser) is leaving with one tool and coming with the other.
+    if ((pen_last & PEN_IN) && (pen_last & PEN_ERASER) != (flags & PEN_ERASER))
+        pen_out();
+    bool tip = flags & PEN_TIP;
+    emit(fd_pen, EV_ABS, ABS_X, clampi(x, 0, width - 1));
+    emit(fd_pen, EV_ABS, ABS_Y, clampi(y, 0, height - 1));
+    emit(fd_pen, EV_ABS, ABS_PRESSURE, tip ? clampi(pressure, 1, 4095) : 0);
+    emit(fd_pen, EV_ABS, ABS_TILT_X, clampi(tilt_x, -64, 63));
+    emit(fd_pen, EV_ABS, ABS_TILT_Y, clampi(tilt_y, -64, 63));
+    if (!(pen_last & PEN_IN))
+        emit(fd_pen, EV_KEY, (flags & PEN_ERASER) ? BTN_TOOL_RUBBER : BTN_TOOL_PEN, 1);
+    emit(fd_pen, EV_KEY, BTN_TOUCH, tip);
+    emit(fd_pen, EV_KEY, BTN_STYLUS, (flags & PEN_BUTTON1) ? 1 : 0);
+    emit(fd_pen, EV_KEY, BTN_STYLUS2, (flags & PEN_BUTTON2) ? 1 : 0);
+    syn(fd_pen);
+    pen_last = flags;
 }
 
 // ---------------------------------------------------------------- game controller
@@ -283,6 +368,7 @@ static void reset_all(void)
     for (int s = 0; s < MAX_SLOTS; s++)
         if (tracking_ids[s] > 0)
             touch(s, "up", 0, 0);
+    pen_out();
     pad_off();
 }
 
@@ -352,6 +438,12 @@ static void handle(char *line)
         }
     } else if (!strcmp(cmd, "touch") && sscanf(line, "%*s %d %7s %d %d", &a, what, &c, &d) >= 2) {
         touch(a, what, c, d);
+    } else if (!strcmp(cmd, "pen")) {
+        int x, y, p, tx, ty, flags;
+        if (sscanf(line, "%*s %d %d %d %d %d %d", &x, &y, &p, &tx, &ty, &flags) == 6)
+            pen(x, y, p, tx, ty, flags);
+        else
+            pen_out();
     } else if (!strcmp(cmd, "reset")) {
         reset_all();
     } else {
@@ -371,6 +463,7 @@ int main(void)
     if (fd_ptr >= 0) ioctl(fd_ptr, UI_DEV_DESTROY);
     if (fd_kbd >= 0) ioctl(fd_kbd, UI_DEV_DESTROY);
     if (fd_touch >= 0) ioctl(fd_touch, UI_DEV_DESTROY);
+    if (fd_pen >= 0) ioctl(fd_pen, UI_DEV_DESTROY);
     pad_off();
     return 0;
 }

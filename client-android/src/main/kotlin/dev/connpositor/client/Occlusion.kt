@@ -28,7 +28,8 @@ internal fun liveVideoWindows(
     val live = LinkedHashSet<Int>()
     var pixels = 0L
     for (w in windows.filter { !it.minimized }.sortedByDescending { it.stack }) {
-        if (w.kind == WindowKind.VIDEO && live.size < limit && isVisible(clip(w.frame, screen), above)) {
+        val video = w.kind == WindowKind.VIDEO || w.kind == WindowKind.DRAWN && android.os.Build.VERSION.SDK_INT < 31
+        if (video && live.size < limit && isVisible(clip(w.frame, screen), above)) {
             val cost = w.client.w.toLong().coerceAtLeast(1) * w.client.h.toLong().coerceAtLeast(1)
             // The top-most visible window always gets a decoder, whatever the budget says.
             if (live.isEmpty() || pixels + cost <= maxPixels) {

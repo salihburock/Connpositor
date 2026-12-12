@@ -78,6 +78,14 @@ digits of its key fingerprint, and the app lists what it finds. Discovery is onl
 a computer found this way is trusted only after pairing, by its full key. A paired computer that
 changes address is still recognised by its key. Turn announcing off with `discovery=false`.
 
+## Drawn windows
+
+Qt applications with the Connpositor Qt plugin ([drawn-windows.md](drawn-windows.md)) listen on a
+Unix socket in `$XDG_RUNTIME_DIR/connpositor/`, which only your user can open, and the plugin also
+checks that the connecting process belongs to your user (`SO_PEERCRED`). What they draw reaches the
+device inside the same TLS connection as everything else. The host serves a device the font files
+those windows use, and only files under the system and user font directories.
+
 ## Threat model
 
 **Protected against:**

@@ -7,6 +7,9 @@ package dev.connpositor.protocol
 sealed interface Message {
     val type: Int
 
+    /** A message of a type this side does not know (a newer peer's): skipped. */
+    data class Unknown(override val type: Int) : Message
+
     // ------------------------------------------------------------ host -> client
 
     data class Hello(val version: Int, val hostName: String, val screen: Rect, val scale: Float) : Message {
@@ -129,9 +132,43 @@ sealed interface Message {
         override fun hashCode() = data.contentHashCode()
     }
 
-    /** Installed applications, for the launcher (answer to [AppsRequest]). */
-    data class Apps(val apps: List<AppEntry>) : Message {
+    /**
+     * Installed applications, for the launcher (answer to [AppsRequest]), and the ids of the
+     * launcher's favorites in their order.
+     */
+    data class Apps(val apps: List<AppEntry>, val favorites: List<String> = emptyList()) : Message {
         override val type get() = 19
+    }
+
+    /** The host's system tray: every item, sent on connect and whenever one changes. */
+    data class Tray(val items: List<TrayItemInfo>) : Message {
+        override val type get() = 28
+    }
+
+    /** The entries of a tray item's menu under [parent] (0: the whole menu), answer to [TrayMenuRequest]. */
+    data class TrayMenu(val key: String, val parent: Int, val entries: List<TrayMenuEntry>) : Message {
+        override val type get() = 29
+    }
+
+    /**
+     * The state of one part of the desktop shell drawn by the client (a tray widget, the media
+     * player, notifications...), as a JSON object; the [topic] names the part and its schema.
+     * Sent on connect and whenever it changes. A client ignores topics it does not know.
+     */
+    data class ShellUpdate(val topic: String, val json: String) : Message {
+        override val type get() = 30
+    }
+
+    /** The laptop's sound starts for this device: PCM, 16-bit little-endian, interleaved. */
+    data class AudioFormat(val sampleRate: Int, val channels: Int) : Message {
+        override val type get() = 31
+    }
+
+    /** A piece of the laptop's sound (see [AudioFormat]), about 20 ms. */
+    class AudioData(val data: ByteArray) : Message {
+        override val type get() = 32
+        override fun equals(other: Any?) = other is AudioData && data.contentEquals(other.data)
+        override fun hashCode() = data.contentHashCode()
     }
 
     // ------------------------------------------------------------ client -> host
@@ -161,6 +198,8 @@ sealed interface Message {
         val maxVideoPixels: Int = 0,
         /** Picture sizes must be multiples of this (some decoders want 16); the host pads to it. */
         val videoAlign: Int = 2,
+        /** The client can draw DRAWN windows (glyph drawing needs Android 12); otherwise it gets video for them. */
+        val drawn: Boolean = false,
     ) : Message {
         override val type get() = 64
     }
@@ -310,6 +349,78 @@ sealed interface Message {
         override val type get() = 91
     }
 
+    /** A tap on a tray item: [ACTIVATE] (left click), [SECONDARY] (middle click) or [CONTEXT] (its own menu). */
+    data class TrayActivate(val key: String, val action: Int) : Message {
+        override val type get() = 97
+
+        companion object {
+            const val ACTIVATE = 0
+            const val SECONDARY = 1
+            const val CONTEXT = 2
+        }
+    }
+
+    /** Asks for a tray item's menu, or one of its submenus ([parent] = the submenu's entry id). */
+    data class TrayMenuRequest(val key: String, val parent: Int) : Message {
+        override val type get() = 98
+    }
+
+    /** A tap on a tray menu entry. */
+    data class TrayMenuClick(val key: String, val id: Int) : Message {
+        override val type get() = 99
+    }
+
+    /** An action on a shell part ([ShellUpdate.topic]) with JSON arguments; a host ignores unknown ones. */
+    data class ShellAction(val topic: String, val action: String, val json: String = "{}") : Message {
+        override val type get() = 100
+    }
+
+    /** Play the laptop's sound on this device ([on]); [exclusive]: only here, the laptop's speakers silent meanwhile. */
+    data class AudioStream(val on: Boolean, val exclusive: Boolean) : Message {
+        override val type get() = 101
+    }
+
+    /**
+     * The laptop's own mouse, moved like a touchpad does: position as fractions of the laptop's
+     * screen (not of a window), button presses and scrolling where the pointer is. A click goes to
+     * whatever is under the pointer there, as with a real mouse.
+     */
+    data class ScreenPointer(
+        val action: PointerAction,
+        val x: Float, val y: Float,
+        val button: Int = 0,
+        val scrollX: Float = 0f, val scrollY: Float = 0f,
+    ) : Message {
+        override val type get() = 102
+    }
+
+    /**
+     * One sample of a pen (stylus) over [wid], for a drawing tablet on the host: position as fractions
+     * of the window's client area, tip [pressure] 0..1, tilt in degrees (-64..63, positive towards
+     * the right / the bottom), [flags] the PEN_* bits. A sample without [IN] means the pen left.
+     */
+    data class Pen(
+        val wid: Int,
+        val x: Float, val y: Float,
+        val pressure: Float,
+        val tiltX: Float, val tiltY: Float,
+        val flags: Int,
+    ) : Message {
+        override val type get() = 96
+
+        companion object {
+            /** The pen is over the screen (hovering or touching). */
+            const val IN = 1
+            /** The tip touches the screen. */
+            const val TIP = 2
+            /** The pen's (first) side button. */
+            const val BUTTON1 = 4
+            const val BUTTON2 = 8
+            /** The eraser end, not the tip. */
+            const val ERASER = 16
+        }
+    }
+
     /**
      * Full state of the host's virtual game controller (an Xbox 360 pad, created on first use).
      * Sticks -1..1 with up/left negative, triggers 0..1, [buttons] = [GamepadButtons] bits.
@@ -321,6 +432,29 @@ sealed interface Message {
         val lt: Float, val rt: Float,
     ) : Message {
         override val type get() = 92
+    }
+
+    /**
+     * What a DRAWN window's application drew: a region of the window and the drawing calls that
+     * fill it (format: native/qt-platform/drawn.h). [full]: the region is the whole window, so
+     * everything received before can be dropped.
+     */
+    class DrawFrame(val wid: Int, val full: Boolean, val data: ByteArray) : Message {
+        override val type get() = 26
+        override fun equals(other: Any?) = other is DrawFrame && wid == other.wid && full == other.full && data.contentEquals(other.data)
+        override fun hashCode() = 31 * wid + data.contentHashCode()
+    }
+
+    /** A font file used by drawn windows ([DrawFontRequest]); empty data means not available. */
+    class DrawFont(val path: String, val data: ByteArray) : Message {
+        override val type get() = 27
+        override fun equals(other: Any?) = other is DrawFont && path == other.path && data.contentEquals(other.data)
+        override fun hashCode() = path.hashCode()
+    }
+
+    /** Ask for a font file a drawn window uses, by its path on the host. */
+    data class DrawFontRequest(val path: String) : Message {
+        override val type get() = 95
     }
 
     /** The host's clipboard history, newest first; [copied]: answers a request with copyFirst. */

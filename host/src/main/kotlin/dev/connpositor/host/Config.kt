@@ -31,6 +31,13 @@ data class Config(
     val pairing: Boolean = true,
     /** Announce this computer on the local network (mDNS / DNS-SD through Avahi). */
     val discovery: Boolean = true,
+    /**
+     * Show Dolphin windows as Connpositor's own file grid (listings and thumbnails) instead of
+     * Dolphin itself (drawn with the Qt plugin, or video).
+     */
+    val dolphinListing: Boolean = false,
+    /** Show an icon with a menu in the system tray. */
+    val tray: Boolean = true,
 ) {
     companion object {
         private val log = Log("config")
@@ -66,7 +73,28 @@ data class Config(
                 wallpaper = props.getProperty("wallpaper", d.wallpaper),
                 pairing = props.getProperty("pairing")?.toBoolean() ?: d.pairing,
                 discovery = props.getProperty("discovery")?.toBoolean() ?: d.discovery,
+                dolphinListing = props.getProperty("dolphin-listing")?.toBoolean() ?: d.dolphinListing,
+                tray = props.getProperty("tray")?.toBoolean() ?: d.tray,
             )
+        }
+
+        /** Changes one setting in `host.conf` (from the tray menu); comments and other lines stay as they are. */
+        @Synchronized
+        fun store(key: String, value: String) {
+            val old = if (Files.exists(file)) Files.readAllLines(file) else listOf("#Connpositor host settings")
+            Files.createDirectories(dir)
+            val tmp = dir.resolve("host.conf.tmp")
+            Files.deleteIfExists(tmp)
+            Files.createFile(tmp, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+            Files.write(tmp, withSetting(old, key, value))
+            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        }
+
+        /** [lines] with `key=value` in place of the setting's line (its last one counts), or added at the end. */
+        internal fun withSetting(lines: List<String>, key: String, value: String): List<String> {
+            val at = lines.indices.filter { Regex("\\s*${Regex.escape(key)}\\s*([=:\\s].*)?").matches(lines[it]) }
+            if (at.isEmpty()) return lines + "$key=$value"
+            return lines.mapIndexedNotNull { i, line -> if (i == at.last()) "$key=$value" else line.takeIf { i !in at } }
         }
 
         /** This computer's TLS identity (`host.key` / `host.crt`, created on first start). */

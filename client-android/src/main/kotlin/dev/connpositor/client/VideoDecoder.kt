@@ -37,15 +37,15 @@ object CodecThread {
  * released on [CodecThread].
  *
  * [onError] is called at most once; the decoder is unusable afterwards and should be replaced.
- * [tuning] is how much low-latency configuration to apply (see [TUNING_FULL]); a decoder that failed
- * is retried with less.
+ * [requestedTuning] is how much low-latency configuration to apply (see [TUNING_FULL]; less if the
+ * decoder is known to refuse it, see [DecoderQuirks]); a decoder that failed is retried with less.
  */
 class VideoDecoder(
     private val codec: VideoCodec,
     private val width: Int,
     private val height: Int,
     private val surface: Surface,
-    private val tuning: Int = TUNING_FULL,
+    private val requestedTuning: Int = TUNING_FULL,
     onError: (String) -> Unit,
 ) {
     private val thread = HandlerThread("decoder-${codec.name}").apply { start() }
@@ -70,6 +70,7 @@ class VideoDecoder(
         private set
 
     /** How much low-latency configuration this decoder was started with. */
+    @Volatile private var tuning = requestedTuning
     val tuningLevel: Int get() = tuning
     @Volatile private var counted = false
 
@@ -104,6 +105,7 @@ class VideoDecoder(
             onError("no decoder for $mime")
             return false
         }
+        tuning = maxOf(requestedTuning, DecoderQuirks.minTuning(name))
         val caps = runCatching { decoders(mime).first { it.name == name }.getCapabilitiesForType(mime).videoCapabilities }.getOrNull()
         if (caps != null && !caps.isSizeSupported(width, height)) {
             startFailed = true
@@ -132,6 +134,11 @@ class VideoDecoder(
             runCatching { c?.release() }
             startFailed = true
             startErrorCode = (e as? MediaCodec.CodecException)?.errorCode ?: 0
+            // Refused while no other low-latency decoder runs: not for lack of resources but the
+            // settings themselves (see DecoderQuirks).
+            if (tuning < TUNING_NONE && startErrorCode != INSUFFICIENT_RESOURCE && LowLatencySlots.running == 0) {
+                DecoderQuirks.refused(name, tuning)
+            }
             val code = (e as? MediaCodec.CodecException)?.let { " (code ${it.errorCode}${if (it.isTransient) ", transient" else ""})" } ?: ""
             onError("$name ${width}x$height tuning $tuning: start failed: ${e.javaClass.simpleName} ${e.message}$code")
             false
@@ -244,6 +251,9 @@ class VideoDecoder(
 
         /** The decoder's defaults. */
         const val TUNING_NONE = 2
+
+        /** MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE */
+        const val INSUFFICIENT_RESOURCE = 1100
 
         private fun decoders(mime: String): List<MediaCodecInfo> =
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
@@ -411,6 +421,9 @@ object LowLatencySlots {
         if (tuning < VideoDecoder.TUNING_NONE) active.decrementAndGet()
     }
 
+    /** Low-latency decoders running now. */
+    val running: Int get() = active.get()
+
     /** A low-latency decoder was refused for lack of resources while [active] others ran. */
     fun refused() {
         val running = active.get()
@@ -425,6 +438,46 @@ object LowLatencySlots {
 
     fun reset() {
         limit = Int.MAX_VALUE
+    }
+}
+
+/**
+ * Low-latency settings a decoder refuses outright, remembered per decoder and firmware. HiSilicon's
+ * HEVC decoder (a Huawei tablet) fails to start (0x80001001) with any of them, even as the only
+ * decoder, so every new window failed twice before it got a plain decoder and took about two
+ * seconds to show. Learned from a start that fails while no other low-latency decoder runs (so not
+ * for lack of resources); later decoders start with what works.
+ */
+object DecoderQuirks {
+    private const val PREFS = "decoder-quirks"
+    private var prefs: android.content.SharedPreferences? = null
+    private val minTuning = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /** Firmware updates may fix a decoder: what was learned holds for this build of Android only. */
+    private fun key(decoder: String) = "$decoder@${Build.FINGERPRINT}"
+
+    fun init(context: android.content.Context) {
+        val p = context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+        prefs = p
+        val suffix = "@${Build.FINGERPRINT}"
+        for ((k, v) in p.all) if (k.endsWith(suffix) && v is Int) minTuning[k.removeSuffix(suffix)] = v
+    }
+
+    fun minTuning(decoder: String): Int = minTuning[decoder] ?: VideoDecoder.TUNING_FULL
+
+    /** [decoder] could not start with [tuning], on its own: start it with less from now on. */
+    fun refused(decoder: String, tuning: Int) {
+        val next = (tuning + 1).coerceAtMost(VideoDecoder.TUNING_NONE)
+        if (next <= minTuning(decoder)) return
+        minTuning[decoder] = next
+        prefs?.edit()?.putInt(key(decoder), next)?.apply()
+        Log.i(HostConnection.TAG, "decoder $decoder refuses tuning $tuning; starting it with tuning $next from now on")
+    }
+
+    /** Forget what was learned (a new decoder test). */
+    fun reset() {
+        minTuning.clear()
+        prefs?.edit()?.clear()?.apply()
     }
 }
 

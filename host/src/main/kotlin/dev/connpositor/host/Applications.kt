@@ -23,8 +23,10 @@ object Applications {
         val wmClass: String,
         /** Shown in menus (not NoDisplay/Hidden/OnlyShowIn other desktops). */
         val visible: Boolean,
+        /** Plasma launcher submenus ([launcherCategories]). */
+        val categories: List<String> = emptyList(),
     ) {
-        fun toApp() = AppEntry(id, name, genericName, icon, keywords)
+        fun toApp() = AppEntry(id, name, genericName, icon, keywords, categories)
     }
 
     @Volatile private var index: Map<String, Entry> = emptyMap()
@@ -104,8 +106,31 @@ object Applications {
             keywords = listOfNotNull(localized(group, "Keywords"), group["Categories"]).joinToString(";"),
             wmClass = group["StartupWMClass"] ?: "",
             visible = visible,
+            categories = launcherCategories(group["Categories"].orEmpty().split(';').filter { it.isNotBlank() }.toSet()),
         )
     }
+
+    /**
+     * The top-level submenus of Plasma's launcher an application with these freedesktop categories
+     * is in, as /etc/xdg/menus/plasma-applications.menu sorts them ("Lost & Found" for the rest).
+     */
+    fun launcherCategories(c: Set<String>): List<String> {
+        val out = ArrayList<String>()
+        if ("Development" in c) out += "Development"
+        if ("Education" in c) out += "Education"
+        if ("Education" !in c && (c.any { it in SCIENCE })) out += "Science & Math"
+        if ("Game" in c) out += "Games"
+        if ("Graphics" in c) out += "Graphics"
+        if ("Network" in c) out += "Internet"
+        if ("AudioVideo" in c || "Audio" in c || "Video" in c) out += "Multimedia"
+        if ("Office" in c) out += "Office"
+        if ("System" in c || "Settings" in c) out += "System"
+        if ("Utility" in c || "TextEditor" in c || "Accessibility" in c) out += "Utilities"
+        if ("Documentation" in c) out += "Help"
+        return out.ifEmpty { listOf("Lost & Found") }
+    }
+
+    private val SCIENCE = setOf("Science", "Math", "Astronomy", "Biology", "Chemistry", "Geology", "MedicalSoftware", "Physics")
 
     /** `Key[lang]` for the session language if present, else `Key`. */
     private fun localized(group: Map<String, String>, key: String): String? {
@@ -143,6 +168,26 @@ object PlasmaPanel {
 
     data class Info(val launchers: List<AppEntry>, val clockSeconds: Boolean)
 
+    /**
+     * The favorites of Plasma's application launcher (Kickoff), in their order: kept by the activity
+     * manager per launcher instance; the one in the bottom panel if there are several.
+     */
+    fun launcherFavorites(): List<String> {
+        val stats = KonsoleStyle.ini(Path.of(home, ".config/kactivitymanagerd-statsrc"))
+        val groups = stats.filterKeys { FAVORITES.matches(it) }
+        if (groups.isEmpty()) return emptyList()
+        val config = KonsoleStyle.ini(Path.of(home, ".config/plasma-org.kde.plasma.desktop-appletsrc"))
+        val panels = config.filter { (k, v) -> CONTAINMENT.matches(k) && v["plugin"] == "org.kde.panel" }
+        val order = panels.entries.sortedBy { if (it.value["location"] == "4") 0 else 1 }.map { it.key }
+        val kickoffs = order.flatMap { prefix ->
+            config.filter { (k, v) -> k.startsWith("$prefix][Applets][") && k.count { it == ']' } == 3 && v["plugin"] in LAUNCHERS }
+                .keys.map { it.substringAfterLast('[') }
+        }
+        val group = kickoffs.firstNotNullOfOrNull { id -> groups.entries.firstOrNull { FAVORITES.matchEntire(it.key)?.groupValues?.get(1) == id } }
+            ?: groups.entries.first()
+        return group.value["ordering"].orEmpty().split(',').mapNotNull { resolve(it.trim())?.id }.distinct()
+    }
+
     fun read(): Info {
         val config = KonsoleStyle.ini(Path.of(home, ".config/plasma-org.kde.plasma.desktop-appletsrc"))
         // The panel at the bottom (location 4) of screen 0, else any panel.
@@ -178,6 +223,8 @@ object PlasmaPanel {
     }.getOrNull()
 
     private val CONTAINMENT = Regex("^Containments\\]\\[\\d+$")
+    private val FAVORITES = Regex("""^Favorites-org\.kde\.plasma\.kickoff\.favorites\.instance-(\d+)-global$""")
+    private val LAUNCHERS = setOf("org.kde.plasma.kickoff", "org.kde.plasma.kicker", "org.kde.plasma.kickerdash")
     private val TASK_MANAGERS = setOf("org.kde.plasma.icontasks", "org.kde.plasma.taskmanager")
 }
 

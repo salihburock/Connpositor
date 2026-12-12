@@ -48,3 +48,19 @@ jobs:
         run: |
           make -C native/input
           make -C native/wincast
+
+  # The Qt plugin uses Qt's private API: built against the newest Qt (Arch's), to catch Qt releases
+  # that break it before users' automatic rebuilds do.
+  qt-plugin:
+    name: Qt plugin (current Qt)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Dependencies
+        run: pacman -Syu --noconfirm --needed base-devel cmake qt6-base qt6-wayland
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          cmake -S native/qt-platform -B build-qt -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQT_NO_PRIVATE_MODULE_WARNING=ON
+          cmake --build build-qt -j"$(nproc)"
+          ls -l build-qt/*.so

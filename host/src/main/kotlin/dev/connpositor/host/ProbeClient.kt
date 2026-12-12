@@ -27,7 +27,7 @@ import kotlin.system.exitProcess
  *   probe-client [host] [port] [--video=<title substring>] [--term] [--files=<title substring>]
  *                [--mirror=<title>] [--text=<title> [--expect=<text>] [--type]] [--click=<title>]
  *                [--out=<dir>] [--codec=h264|hevc|av1] [--max-video=WxH]
- *                [--pair | --stranger]
+ *                [--drawn=<title substring, #wid or @popup> [--seconds=3]] [--pair | --stranger]
  *
  * The probe has its own key (`probe.key` next to the host's). It runs as the same user as the
  * host, so it adds itself to the paired devices; `--pair` goes through real pairing instead
@@ -94,6 +94,7 @@ fun main(args: Array<String>) {
         Message.ClientHello(
             PROTOCOL_VERSION, pair, "probe", 2560, 1600, 1f, listOf(codec), 8,
             maxVideoWidth = maxW, maxVideoHeight = maxH, videoAlign = if (maxW > 0) 16 else 2,
+            drawn = opts.containsKey("drawn"),
         ),
     )
     if (pair) {
@@ -116,6 +117,35 @@ fun main(args: Array<String>) {
     Thread.sleep(500)
     println("windows: ${windows.size}")
     windows.values.sortedBy { it.stack }.forEach { println("  #${it.wid} ${it.kind} ${it.appClass} '${it.title}' ${it.client}") }
+
+    // A drawn window (Qt plugin): its recorded frames for 3 s, the first one saved for inspection.
+    opts["drawn"]?.let { needle ->
+        val byId = needle.removePrefix("#").toIntOrNull()?.takeIf { needle.startsWith("#") }
+        // "@popup": the top-most open menu or tooltip.
+        val w = if (needle == "@popup") windows.values.filter { it.layer == WindowInfo.LAYER_POPUP }.maxByOrNull { it.stack }
+            else windows.values.firstOrNull { if (byId != null) it.wid == byId else it.title.contains(needle) }
+        if (w == null) {
+            println("no window matching '$needle'")
+        } else {
+            println("== drawn #${w.wid} '${w.title}' (kind ${w.kind})")
+            writer.write(Message.Subscribe(w.wid))
+            var frames = 0
+            var full = 0
+            var bytes = 0L
+            val end = System.currentTimeMillis() + (opts["seconds"]?.toLongOrNull() ?: 3) * 1000
+            while (System.currentTimeMillis() < end) {
+                val m = expect(end - System.currentTimeMillis()) { it is Message.DrawFrame && it.wid == w.wid } as? Message.DrawFrame ?: break
+                File(outDir, "drawn-${w.wid}-$frames.bin").writeBytes(m.data)
+                val b = java.nio.ByteBuffer.wrap(m.data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                println("  frame $frames: ${b.getInt(1)}x${b.getInt(5)}${if (m.full) " full" else ""}, ${m.data.size} bytes")
+                frames++
+                if (m.full) full++
+                bytes += m.data.size
+            }
+            println("drawn frames: $frames ($full full), ${bytes / 1024} KiB")
+            writer.write(Message.Unsubscribe(w.wid))
+        }
+    }
 
     opts["video"]?.let { needle ->
         // "#12" picks window 12; anything else is a title substring.

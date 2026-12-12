@@ -22,6 +22,8 @@ class TerminalService(private val hub: Hub) {
     /** Konsole profile per wid, learned while mapping Konsole windows. */
     private val profiles = ConcurrentHashMap<Int, String>()
     private var nextTab = 1
+    /** Ctrl+Alt+T and the other global shortcuts typed in a terminal view go to Plasma, as on the laptop. */
+    private val shortcuts = TerminalShortcuts(GlobalShortcutLookup(hub.kwin)::isGlobal) { hub.input.combo(*it) }
 
     fun sessionExists(name: String): Boolean {
         konsoleKey(name)?.let { (pid, _) -> return KonsolePlugins.hasPlugin(pid) }
@@ -101,6 +103,7 @@ class TerminalService(private val hub: Hub) {
     fun input(wid: Int, data: ByteArray) {
         val hw = hub.window(wid) ?: return
         if (hub.config.viewOnly && !hw.virtual) return
+        if (!hub.config.viewOnly && shortcuts.handle(data)) return
         synchronized(this) { sessions[wid] }?.input(data)
     }
 
@@ -181,6 +184,8 @@ class TerminalService(private val hub: Hub) {
         TermSession(hw, key), KonsoleSessionListener {
         private val conn = KonsolePlugins.connection(pid)
         @Volatile private var open = conn != null
+        /** The session's colour scheme, to show colours as Konsole does (see [KonsoleSgr]). */
+        @Volatile private var colors = KonsoleColors.BREEZE
         override val alive get() = open && conn?.alive == true
 
         override fun add(c: ClientConnection) {
@@ -192,6 +197,7 @@ class TerminalService(private val hub: Hub) {
 
         override fun attached(cols: Int, rows: Int, title: String, profile: String) {
             val st = style(hw, profile)
+            colors = runCatching { KonsoleStyle.colors(profile.takeIf { it.isNotBlank() } ?: profiles[hw.wid]) }.getOrDefault(KonsoleColors.BREEZE)
             for (c in subscribers) {
                 c.send(Message.TermAttached(hw.wid, cols, rows, st))
                 ready += c
@@ -199,7 +205,7 @@ class TerminalService(private val hub: Hub) {
         }
 
         override fun output(data: ByteArray) {
-            val msg = Message.TermOutput(hw.wid, data)
+            val msg = Message.TermOutput(hw.wid, KonsoleSgr.resolve(data, colors))
             for (c in ready) c.send(msg)
         }
 

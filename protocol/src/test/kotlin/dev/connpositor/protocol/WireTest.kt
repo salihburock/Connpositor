@@ -32,7 +32,7 @@ class WireTest {
         Message.WebOpen(11, "http://127.0.0.1:8000/"),
         Message.Error("nope"),
         Message.Pong(42),
-        Message.ClientHello(PROTOCOL_VERSION, true, "Pixel", 2992, 1344, 2.6f, listOf(VideoCodec.H264, VideoCodec.AV1), 4, 96, 96, 1920, 1088, 2088960, 16),
+        Message.ClientHello(PROTOCOL_VERSION, true, "Pixel", 2992, 1344, 2.6f, listOf(VideoCodec.H264, VideoCodec.AV1), 4, 96, 96, 1920, 1088, 2088960, 16, drawn = true),
         Message.Subscribe(7),
         Message.Unsubscribe(7),
         Message.WindowCommand(7, WindowAction.SET_GEOMETRY, Rect(1, 2, 3, 4)),
@@ -55,7 +55,13 @@ class WireTest {
         Message.Desktops(1, listOf("Desktop 1", "Masaüstü 2", "")),
         Message.SetDesktop(3),
         Message.Panel(listOf(AppEntry("org.kde.dolphin.desktop", "Dolphin", "File Manager", "system-file-manager", "files;")), true),
-        Message.Apps(listOf(AppEntry("a.desktop", "A", "", "/opt/a.png", ""))),
+        Message.Apps(
+            listOf(
+                AppEntry("a.desktop", "A", "", "/opt/a.png", ""),
+                AppEntry("org.kde.kate.desktop", "Kate", "Text Editor", "kate", "editor", listOf("Development", "Utilities")),
+            ),
+            listOf("org.kde.kate.desktop", "systemsettings.desktop"),
+        ),
         Message.AppsRequest,
         Message.Launch("org.kde.konsole.desktop"),
         Message.ShowDesktop,
@@ -66,8 +72,27 @@ class WireTest {
         Message.ClipboardRequest(true),
         Message.ClipboardSet("çğü\nline 2", paste = true),
         Message.Gamepad(GamepadButtons.A or GamepadButtons.UP, -1f, 0.5f, 0f, 0f, 1f, 0.25f),
+        Message.Tray(listOf(TrayItemInfo(":1.57/StatusNotifierItem", "Telegram", "Telegram\n3 unread", "/run/user/1000/t.png", TrayItemInfo.ATTENTION, false, true))),
+        Message.TrayMenu(":1.57/StatusNotifierItem", 0, listOf(
+            TrayMenuEntry(1, 0, "Open", "", TrayMenuEntry.NORMAL, false, true, false),
+            TrayMenuEntry(2, 0, "", "", TrayMenuEntry.SEPARATOR, false, true, false),
+            TrayMenuEntry(3, 0, "Mute", "audio-volume-muted", TrayMenuEntry.CHECK, true, false, true),
+        )),
+        Message.TrayActivate(":1.57/StatusNotifierItem", Message.TrayActivate.CONTEXT),
+        Message.TrayMenuRequest(":1.57/StatusNotifierItem", 3),
+        Message.TrayMenuClick(":1.57/StatusNotifierItem", 1),
+        Message.ShellUpdate("audio", """{"volume":42,"muted":false,"name":"Speakers – Ayşe's"}"""),
+        Message.ShellAction("audio", "setVolume", """{"volume":55}"""),
+        Message.AudioFormat(48000, 2),
+        Message.AudioData(ByteArray(3840) { (it % 251).toByte() }),
+        Message.AudioStream(on = true, exclusive = false),
+        Message.ScreenPointer(PointerAction.SCROLL, 0.25f, 0.75f, 0, 0.5f, -2f),
+        Message.Pen(7, 0.25f, 0.5f, 0.75f, -12f, 30f, Message.Pen.IN or Message.Pen.TIP or Message.Pen.BUTTON1),
         Message.ClipboardHistory(listOf("newest", "", "older"), copied = true),
         Message.Wallpaper(byteArrayOf(-1, -40, -1)),
+        Message.DrawFrame(7, true, byteArrayOf(1, 0, 0, 0, 2)),
+        Message.DrawFont("/usr/share/fonts/noto/NotoSans-Regular.ttf", byteArrayOf(0, 1, 0, 0)),
+        Message.DrawFontRequest("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
         Message.NotPaired("laptop"),
         Message.PairCommit("laptop", ByteArray(32) { it.toByte() }),
         Message.PairNonce(ByteArray(32) { (it * 3).toByte() }),
@@ -125,6 +150,28 @@ class WireTest {
     @Test
     fun everyTypeIdIsCovered() {
         assertEquals(samples.size, samples.map { it.type }.toSet().size)
+    }
+
+    /** A newer peer's message type is skipped, and the stream goes on with the next message. */
+    @Test
+    fun unknownMessageTypesAreSkipped() {
+        val unknown = byteArrayOf(0, 0, 0, 4, 250.toByte(), 1, 2, 3) // length 4: type 250 + 3 bytes
+        val next = Wire.encode(Message.Ping(42))
+        val reader = FrameReader(ByteArrayInputStream(unknown + next))
+        assertEquals(Message.Unknown(250), reader.read())
+        assertEquals(Message.Ping(42), reader.read())
+        assertNull(reader.read())
+    }
+
+    @Test
+    fun jsonRoundTrip() {
+        val value = mapOf(
+            "name" to "Hoparlör \"Ayşe\"\n\t\\ ı İ 🎵",
+            "volume" to 42.5, "muted" to false, "none" to null,
+            "streams" to listOf(mapOf("app" to "Firefox", "level" to 0.0), emptyMap<String, Any?>()),
+        )
+        assertEquals(value, Json.parse(Json.write(value)))
+        assertEquals(mapOf("a" to listOf(1.0, -2.5, 3e2)), Json.parse(""" { "a" : [ 1 , -2.5 , 3e2 ] } """))
     }
 
     @Test

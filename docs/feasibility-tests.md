@@ -319,3 +319,28 @@ Design and threat model: [`security.md`](security.md). What was checked:
   only after the computer accepted, so the host waits for one answer and notices at once.
 - The integration tests (terminal pipeline, Konsole plugin, live UI screenshots) pass against the TLS
   host with their own self-paired key.
+
+## 17. Drawn windows (Qt plugin, protocol 4)
+
+Design: [`drawn-windows.md`](drawn-windows.md). What was checked:
+
+- **Recording in real applications**, in a hidden headless compositor (weston) with isolated
+  configuration: KWrite, Kate, Okular, Dolphin and System Settings start normally with the plugin;
+  the desktop-portal and secret-service processes started alongside it keep Qt's stock plugin (deny
+  list). Subscribing gives one full frame first: Dolphin 29–41 KB, KWrite 22 KB, Kate 34 KB, Okular
+  24 KB; every frame decodes to its last byte.
+- **What Qt leaves out.** The first version repainted only the top-level widget, and Qt skipped opaque
+  child widgets that were not dirty themselves (the first frame missed Dolphin's file view); it now
+  marks every widget. Windows with GPU-composited parts (KCalc's display, System Settings' Qt Quick
+  pages) report it, and the host keeps them on video.
+- **Fidelity.** The captured frames replayed by the app's renderer (Robolectric, native graphics)
+  against the pixels Qt drew: KWrite 0.12 %, Dolphin 0.18 % of the pixels differ by more than 64/255
+  in some channel (glyph edges), mean difference 0.65/255. Found on the way: desktop Skia stores
+  bitmaps as BGRA, phones as RGBA; the decoder now checks which.
+- **End to end on the real desktop.** A KWrite window started with `connpositor-qt` was matched to its
+  KWin window by title and size and shown as DRAWN 4 ms after the host connected to its process; the
+  probe received 7 frames in 3 s (one full, then the blinking cursor), 55 KiB in total, through TLS.
+- **Safety.** The front plugin loads the recorder only into the Qt version it was built for and
+  otherwise hands over to Qt's own Wayland plugin; the plugin socket accepts only the same user
+  (`SO_PEERCRED`); the host serves font files only from the font directories.
+

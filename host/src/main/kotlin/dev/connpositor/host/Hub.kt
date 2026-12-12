@@ -56,6 +56,9 @@ class HostWindow(
     /** How a Konsole window is shown, as chosen on the tablet (TOGGLE_TEXT). */
     @Volatile var termMode = TermMode.AUTO
 
+    /** The Qt plugin window this window is drawn from (`pid:id`), when its kind is DRAWN. */
+    @Volatile var drawnKey: String? = null
+
     fun info(): WindowInfo {
         val visible = visibleClient()
         val shownFrame = if (overlay && inset != null) visible else frame
@@ -83,14 +86,34 @@ enum class TermMode {
 }
 
 /** Central state: windows from KWin, connected clients and the per-kind services. */
-class Hub(val config: Config) : KWinListener {
+class Hub(initial: Config) : KWinListener {
     private val log = Log("hub")
+
+    /** The settings; the tray menu changes some of them while running. */
+    @Volatile var config: Config = initial
+        private set
+
+    /** Called when something the tray shows changed: connected devices or a setting. */
+    @Volatile var onStatusChanged: () -> Unit = {}
+
     val kwin = KWinBridge(this)
     val clients = CopyOnWriteArraySet<ClientConnection>()
+
+    /** Devices disconnected from the tray (key fingerprint -> when), see [refuseAfterDisconnect]. */
+    private val disconnected = java.util.concurrent.ConcurrentHashMap<String, Long>()
     val video = VideoService(this)
     val terms = TerminalService(this)
     val files = FilesService(this)
+    val drawn = DrawnService(this)
     val input = InputService(this)
+    /** The applications' tray icons, for the tablet's taskbar. */
+    val systemTray = SystemTray(this)
+    /** The shell parts the tablet draws natively (tray widgets, media, notifications…). */
+    val shell = ShellService(this)
+    /** The laptop's sound, for devices that play it. */
+    val audioStream = AudioStreamService()
+    /** KWin's window operations state, for the tablet's window menus. */
+    val windowState = WindowsTopic(this)
 
     /** This computer's TLS identity, the devices paired with it, and new pairings. */
     val identity = Config.identity()
@@ -115,12 +138,30 @@ class Hub(val config: Config) : KWinListener {
 
     fun start() {
         kwin.start()
+        systemTray.start()
+        runCatching { audioStream.cleanUp() }
+        // Plasma's own tray widgets, drawn natively by the devices (see docs/native-shell.md).
+        shell.register(AudioTopic(shortcut = ::invokeShortcut))
+        shell.register(MediaTopic())
+        shell.register(PowerTopic())
+        shell.register(ThemeTopic())
+        shell.register(SessionTopic())
+        shell.register(windowState)
+        shell.register(NightLightTopic())
+        shell.register(BluetoothTopic())
+        shell.register(NotificationsTopic(raiseApp = ::raiseApp, shortcut = ::invokeShortcut))
+        shell.register(NetworkTopic(clientInterfaces = { clients.mapNotNull { it.localInterface }.toSet() }))
+        shell.start()
     }
 
     fun stop() {
+        systemTray.stop()
+        audioStream.stopAll()
+        shell.stop()
         pairing.close()
         video.stopAll()
         terms.stopAll()
+        drawn.stopAll()
         input.close()
         kwin.close()
     }
@@ -166,6 +207,7 @@ class Hub(val config: Config) : KWinListener {
         }
         // KWin events and tablet commands (TOGGLE_TEXT) may update the same window concurrently.
         synchronized(hw) { update(hw, w, created) }
+        windowState.changed()
     }
 
     private fun update(hw: HostWindow, w: KWinWindow, created: Boolean) {
@@ -190,13 +232,15 @@ class Hub(val config: Config) : KWinListener {
         hw.shown = w.shown
 
         val oldSession = hw.termSession
+        val oldDrawn = hw.drawnKey
         val kind = classify(hw, created)
-        // A Konsole window switched tabs: same kind, other terminal.
-        val sessionChanged = !created && kind == WindowKind.TERMINAL && hw.kind == WindowKind.TERMINAL && hw.termSession != oldSession
+        // A Konsole window switched tabs: same kind, other terminal (or another Qt window drawn).
+        val sessionChanged = !created && kind == hw.kind &&
+            (kind == WindowKind.TERMINAL && hw.termSession != oldSession || kind == WindowKind.DRAWN && hw.drawnKey != oldDrawn)
         val kindChanged = kind != hw.kind || sessionChanged
         if (kindChanged) {
             if (!created) {
-                log.info("window ${hw.wid} '${hw.title}' " + if (sessionChanged) "now shows ${hw.termSession}" else "kind ${hw.kind} -> $kind")
+                log.info("window ${hw.wid} '${hw.title}' " + if (sessionChanged) "now shows ${hw.termSession ?: hw.drawnKey}" else "kind ${hw.kind} -> $kind")
                 stopContent(hw)
             }
             hw.kind = kind
@@ -230,8 +274,10 @@ class Hub(val config: Config) : KWinListener {
             byKey.remove(id)?.also { byWid.remove(it.wid) }
         } ?: return
         log.info("window ${hw.wid} removed")
+        drawn.release(hw)
         stopContent(hw)
         broadcast(Message.WindowRemoved(hw.wid))
+        windowState.changed()
     }
 
     override fun onStack(ids: List<String>) {
@@ -243,10 +289,21 @@ class Hub(val config: Config) : KWinListener {
         for (hw in changed) if (hw.shown) broadcast(Message.WindowUpsert(hw.info()))
     }
 
+    /** The Qt plugin in process [pid] reported window changes: look at that process's windows again. */
+    fun reclassify(pid: Int) {
+        for (hw in windows()) {
+            val kw = hw.kw ?: continue
+            if (kw.pid == pid && !hw.virtual) synchronized(hw) { update(hw, kw, created = false) }
+        }
+    }
+
     private fun classify(hw: HostWindow, created: Boolean): WindowKind {
         val w = hw.kw ?: return hw.kind
         val cls = w.cls.lowercase()
-        if (w.layer != 0) return WindowKind.VIDEO
+        // Qt applications with the Connpositor plugin are drawn by the device itself.
+        hw.drawnKey = drawn.match(hw, w)
+        val native = if (hw.drawnKey != null) WindowKind.DRAWN else WindowKind.VIDEO
+        if (w.layer != 0) return native
         return when {
             cls == "org.kde.konsole" || cls == "konsole" -> {
                 val now = System.currentTimeMillis()
@@ -264,12 +321,12 @@ class Hub(val config: Config) : KWinListener {
                 } else if (!valid) {
                     hw.termSession = null
                 }
-                if (hw.termSession != null && hw.termMode != TermMode.VIDEO) WindowKind.TERMINAL else WindowKind.VIDEO
+                if (hw.termSession != null && hw.termMode != TermMode.VIDEO) WindowKind.TERMINAL else native
             }
-            cls == "org.kde.dolphin" || cls == "dolphin" -> WindowKind.FILES
+            config.dolphinListing && (cls == "org.kde.dolphin" || cls == "dolphin") -> WindowKind.FILES
             config.codeServerUrl.isNotBlank() && (cls in VSCODE_CLASSES || w.desktopFile.lowercase() in VSCODE_CLASSES) ->
                 WindowKind.WEB
-            else -> WindowKind.VIDEO
+            else -> native
         }
     }
 
@@ -311,15 +368,68 @@ class Hub(val config: Config) : KWinListener {
 
     fun clientConnected(c: ClientConnection) {
         clients += c
+        disconnected -= c.fingerprint
         c.send(Message.Hello(dev.connpositor.protocol.PROTOCOL_VERSION, hostName(), Rect(0, 0, screenW, screenH), 1f))
         for (hw in windows()) if (hw.shown) c.send(Message.WindowUpsert(hw.info()))
         if (desktopNames.isNotEmpty()) c.send(Message.Desktops(currentDesktop, desktopNames))
         runCatching { PlasmaPanel.read() }.onSuccess { c.send(Message.Panel(it.launchers, it.clockSeconds)) }
             .onFailure { log.warn("cannot read the Plasma panel: ${it.message}") }
+        c.send(Message.Tray(systemTray.items))
+        shell.clientConnected(c)
         files.workers.execute {
             val width = maxOf(c.hello.widthPx, c.hello.heightPx).coerceAtMost(maxOf(screenW, 1920))
             Wallpaper.jpeg(config.wallpaper, width)?.let { c.send(Message.Wallpaper(it)) }
         }
+        onStatusChanged()
+    }
+
+    // ------------------------------------------------------------ from the tray menu
+
+    fun setViewOnly(on: Boolean) {
+        if (config.viewOnly == on) return
+        config = config.copy(viewOnly = on)
+        // Nothing may stay pressed; without view-only from the start, the virtual devices are missing.
+        if (on) input.reset() else input.setScreen(screenW, screenH)
+        changedSetting("view-only", on)
+    }
+
+    fun setPairing(on: Boolean) {
+        if (config.pairing == on) return
+        config = config.copy(pairing = on)
+        changedSetting("pairing", on)
+    }
+
+    private fun changedSetting(key: String, on: Boolean) {
+        log.info("$key is now ${if (on) "on" else "off"}")
+        runCatching { Config.store(key, on.toString()) }.onFailure { log.warn("cannot save $key to host.conf: $it") }
+        onStatusChanged()
+    }
+
+    /** Ends a device's session; it stays paired and can connect again from the app. */
+    fun disconnect(fingerprint: String) {
+        val sessions = clients.filter { it.fingerprint == fingerprint }
+        if (sessions.isEmpty()) return
+        disconnected[fingerprint] = System.currentTimeMillis()
+        log.info("disconnecting '${sessions[0].hello.deviceName}' (from the tray menu)")
+        sessions.forEach { it.close() }
+    }
+
+    /**
+     * The app reconnects by itself within a second of losing a session. After [disconnect] that one
+     * attempt is refused (which makes the app stop and say why); the next one, by hand, is let in.
+     */
+    fun refuseAfterDisconnect(fingerprint: String): Boolean {
+        val at = disconnected.remove(fingerprint) ?: return false
+        return System.currentTimeMillis() - at < RECONNECT_WINDOW_MS
+    }
+
+    /** Unpairs a device and ends its session. */
+    fun forget(fingerprint: String) {
+        val name = trusted.all().firstOrNull { it.fingerprint == fingerprint }?.name ?: fingerprint.take(8)
+        log.info("unpaired '$name' (from the tray menu)")
+        trusted.remove(listOf(fingerprint))
+        clients.filter { it.fingerprint == fingerprint }.forEach { it.unpaired() }
+        onStatusChanged()
     }
 
     /** wincast trimmed an overlay's transparent margin differently: tell the clients its new extent. */
@@ -344,6 +454,16 @@ class Hub(val config: Config) : KWinListener {
     }
 
     /** A KDE global shortcut by component and name, e.g. ("kwin", "Overview"). */
+    /** Raises the newest window of an application (by its desktop entry, else its name), e.g. after a notification tap. */
+    fun raiseApp(desktopEntry: String, appName: String) {
+        val id = desktopEntry.removeSuffix(".desktop")
+        val hw = windows().filter { w ->
+            !w.overlay && (id.isNotEmpty() && w.appId.removeSuffix(".desktop").equals(id, ignoreCase = true) ||
+                appName.isNotEmpty() && w.appClass.equals(appName, ignoreCase = true))
+        }.maxByOrNull { it.stack } ?: return
+        if (hw.minimized) kwin.unminimize(hw.key) else kwin.activate(hw.key)
+    }
+
     fun invokeShortcut(component: String, name: String) {
         if (config.viewOnly || !component.matches(Regex("[A-Za-z0-9_]+")) || name.isBlank()) return
         runCatching { kwin.remote("org.kde.kglobalaccel", "/component/$component", GlobalShortcutsIface::class.java).invokeShortcut(name) }
@@ -398,9 +518,11 @@ class Hub(val config: Config) : KWinListener {
 
     fun clientGone(c: ClientConnection) {
         clients -= c
+        audioStream.stop(c)
         for (wid in c.subscriptions.toList()) unsubscribe(c, wid)
         // Nothing may stay pressed: a drag, a held sidebar modifier, the game controller.
         input.reset()
+        onStatusChanged()
     }
 
     fun subscribe(c: ClientConnection, wid: Int) {
@@ -411,6 +533,8 @@ class Hub(val config: Config) : KWinListener {
             WindowKind.TERMINAL -> terms.subscribe(hw, c)
             WindowKind.FILES -> files.subscribe(hw, c)
             WindowKind.WEB -> c.send(Message.WebOpen(wid, config.codeServerUrl))
+            // Clients that cannot draw (Android before 12) get the same window as video.
+            WindowKind.DRAWN -> if (c.hello.drawn) drawn.subscribe(hw, c) else video.subscribe(hw, c)
         }
     }
 
@@ -419,12 +543,14 @@ class Hub(val config: Config) : KWinListener {
         video.unsubscribe(wid, c)
         terms.unsubscribe(wid, c)
         files.unsubscribe(wid, c)
+        drawn.unsubscribe(wid, c)
     }
 
     private fun stopContent(hw: HostWindow) {
         video.stop(hw.wid)
         terms.stop(hw.wid)
         files.stop(hw.wid)
+        drawn.stop(hw.wid)
     }
 
     fun windowCommand(msg: Message.WindowCommand) {
@@ -476,6 +602,7 @@ class Hub(val config: Config) : KWinListener {
             "konsole", "yakuake", "kitty", "alacritty", "foot", "wezterm", "xterm", "terminator", "tilix",
             "gnome-terminal", "ptyxis", "ghostty", "connpositor.terminal",
         )
+        private const val RECONNECT_WINDOW_MS = 30_000L
         private const val CLIPBOARD_ITEMS = 30
         private const val CLIPBOARD_ITEM_CHARS = 256 * 1024
         private const val KEY_LEFTCTRL = 29

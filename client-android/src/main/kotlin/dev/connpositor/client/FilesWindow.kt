@@ -160,14 +160,42 @@ private fun ToolButton(label: String, onClick: () -> Unit) {
 }
 
 /** Breeze Dark palette used for client-drawn chrome. */
+/**
+ * The laptop's colours (BreezeDark until the host sends its own through the "theme" shell topic):
+ * Compose state, so a change of scheme or accent on the laptop recolours the app at once.
+ */
 object BreezeDark {
-    val window = Color(0xFF202326)
-    val view = Color(0xFF141618)
-    val text = Color(0xFFFCFCFC)
-    val dim = Color(0xFFA1A9B1)
-    val selection = Color(0xFF3DAEE9).copy(alpha = 0.35f)
-    val accent = Color(0xFF3DAEE9)
-    val titleActive = Color(0xFF2A2E32)
-    val titleInactive = Color(0xFF202326)
-    val border = Color(0xFF3B4045)
+    var window by mutableStateOf(Color(0xFF202326))
+    var windowAlt by mutableStateOf(Color(0xFF292C30))
+    var view by mutableStateOf(Color(0xFF141618))
+    var text by mutableStateOf(Color(0xFFFCFCFC))
+    var dim by mutableStateOf(Color(0xFFA1A9B1))
+    var selection by mutableStateOf(Color(0xFF3DAEE9).copy(alpha = 0.35f))
+    var accent by mutableStateOf(Color(0xFF3DAEE9))
+    var titleActive by mutableStateOf(Color(0xFF292C30))
+    var titleInactive by mutableStateOf(Color(0xFF202326))
+    var border by mutableStateOf(Color(0xFF4C4E51))
+    var menu by mutableStateOf(Color(0xFF1C1F22))
+    var negative by mutableStateOf(Color(0xFFDA4453))
+    var neutral by mutableStateOf(Color(0xFFF67400))
+    var positive by mutableStateOf(Color(0xFF27AE60))
+
+    /** Takes the "theme" topic's colours ("#RRGGBB"); missing or bad values keep the current ones. */
+    fun apply(theme: Map<String, Any?>) {
+        fun c(key: String): Color? = (theme[key] as? String)?.let { runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull() }
+        c("window")?.let { window = it }
+        c("windowAlt")?.let { windowAlt = it }
+        c("view")?.let { view = it }
+        c("text")?.let { text = it }
+        c("textInactive")?.let { dim = it }
+        c("accent")?.let { accent = it }
+        c("selection")?.let { selection = it.copy(alpha = 0.35f) }
+        c("header")?.let { titleActive = it }
+        c("headerInactive")?.let { titleInactive = it }
+        c("separator")?.let { border = it }
+        c("menu")?.let { menu = it }
+        c("negative")?.let { negative = it }
+        c("neutral")?.let { neutral = it }
+        c("positive")?.let { positive = it }
+    }
 }

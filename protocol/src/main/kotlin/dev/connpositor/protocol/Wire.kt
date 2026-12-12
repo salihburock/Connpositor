@@ -77,6 +77,7 @@ object Wire {
                 o.writeFloat(msg.density); o.writeInt(msg.codecs.size); msg.codecs.forEach { o.writeByte(it.ordinal) }
                 o.writeInt(msg.maxDecoders); o.writeInt(msg.minVideoWidth); o.writeInt(msg.minVideoHeight)
                 o.writeInt(msg.maxVideoWidth); o.writeInt(msg.maxVideoHeight); o.writeInt(msg.maxVideoPixels); o.writeInt(msg.videoAlign)
+                o.writeBoolean(msg.drawn)
             }
             is Message.Subscribe -> o.writeInt(msg.wid)
             is Message.Unsubscribe -> o.writeInt(msg.wid)
@@ -104,7 +105,10 @@ object Wire {
             is Message.Desktops -> { o.writeInt(msg.current); o.writeInt(msg.names.size); msg.names.forEach { o.str(it) } }
             is Message.SetDesktop -> o.writeInt(msg.index)
             is Message.Panel -> { o.writeInt(msg.launchers.size); msg.launchers.forEach { o.app(it) }; o.writeBoolean(msg.clockSeconds) }
-            is Message.Apps -> { o.writeInt(msg.apps.size); msg.apps.forEach { o.app(it) } }
+            is Message.Apps -> {
+                o.writeInt(msg.apps.size); msg.apps.forEach { o.app(it) }
+                o.writeInt(msg.favorites.size); msg.favorites.forEach { o.str(it) }
+            }
             is Message.AppsRequest -> {}
             is Message.Launch -> o.str(msg.appId)
             is Message.ShowDesktop -> {}
@@ -116,6 +120,37 @@ object Wire {
             is Message.ClipboardSet -> {
                 o.writeBoolean(msg.text != null); msg.text?.let { o.str(it) }; o.writeBoolean(msg.paste)
             }
+            is Message.Tray -> {
+                o.writeInt(msg.items.size)
+                for (t in msg.items) {
+                    o.str(t.key); o.str(t.title); o.str(t.tooltip); o.str(t.icon); o.writeByte(t.status)
+                    o.writeBoolean(t.itemIsMenu); o.writeBoolean(t.hasMenu)
+                }
+            }
+            is Message.TrayMenu -> {
+                o.str(msg.key); o.writeInt(msg.parent); o.writeInt(msg.entries.size)
+                for (e in msg.entries) {
+                    o.writeInt(e.id); o.writeInt(e.parent); o.str(e.label); o.str(e.icon); o.writeByte(e.kind)
+                    o.writeBoolean(e.checked); o.writeBoolean(e.enabled); o.writeBoolean(e.submenu)
+                }
+            }
+            is Message.TrayActivate -> { o.str(msg.key); o.writeByte(msg.action) }
+            is Message.TrayMenuRequest -> { o.str(msg.key); o.writeInt(msg.parent) }
+            is Message.TrayMenuClick -> { o.str(msg.key); o.writeInt(msg.id) }
+            is Message.ShellUpdate -> { o.str(msg.topic); o.str(msg.json) }
+            is Message.AudioFormat -> { o.writeInt(msg.sampleRate); o.writeByte(msg.channels) }
+            is Message.AudioData -> o.bytes(msg.data)
+            is Message.AudioStream -> { o.writeBoolean(msg.on); o.writeBoolean(msg.exclusive) }
+            is Message.ScreenPointer -> {
+                o.writeByte(msg.action.ordinal); o.writeFloat(msg.x); o.writeFloat(msg.y); o.writeInt(msg.button)
+                o.writeFloat(msg.scrollX); o.writeFloat(msg.scrollY)
+            }
+            is Message.ShellAction -> { o.str(msg.topic); o.str(msg.action); o.str(msg.json) }
+            is Message.Unknown -> throw IOException("cannot send a message of unknown type ${msg.type}")
+            is Message.Pen -> {
+                o.writeInt(msg.wid); o.writeFloat(msg.x); o.writeFloat(msg.y); o.writeFloat(msg.pressure)
+                o.writeFloat(msg.tiltX); o.writeFloat(msg.tiltY); o.writeByte(msg.flags)
+            }
             is Message.Gamepad -> {
                 o.writeInt(msg.buttons)
                 o.writeFloat(msg.lx); o.writeFloat(msg.ly); o.writeFloat(msg.rx); o.writeFloat(msg.ry)
@@ -123,6 +158,9 @@ object Wire {
             }
             is Message.ClipboardHistory -> { o.writeInt(msg.items.size); msg.items.forEach { o.str(it) }; o.writeBoolean(msg.copied) }
             is Message.Wallpaper -> o.bytes(msg.data)
+            is Message.DrawFrame -> { o.writeInt(msg.wid); o.writeBoolean(msg.full); o.bytes(msg.data) }
+            is Message.DrawFont -> { o.str(msg.path); o.bytes(msg.data) }
+            is Message.DrawFontRequest -> o.str(msg.path)
             is Message.NotPaired -> o.str(msg.hostName)
             is Message.PairCommit -> { o.str(msg.hostName); o.bytes(msg.commitment) }
             is Message.PairNonce -> o.bytes(msg.nonce)
@@ -158,7 +196,7 @@ object Wire {
             else Message.ClientHello(
                 version, i.readBoolean(), i.str(), i.readInt(), i.readInt(), i.readFloat(),
                 List(i.count()) { VideoCodec.entries[i.readUnsignedByte()] }, i.readInt(), i.readInt(), i.readInt(),
-                i.intOr(0), i.intOr(0), i.intOr(0), i.intOr(2),
+                i.intOr(0), i.intOr(0), i.intOr(0), i.intOr(2), i.available() > 0 && i.readBoolean(),
             )
         }
         22 -> Message.NotPaired(i.str())
@@ -190,7 +228,7 @@ object Wire {
         17 -> Message.Desktops(i.readInt(), List(i.count()) { i.str() })
         82 -> Message.SetDesktop(i.readInt())
         18 -> Message.Panel(List(i.count()) { i.app() }, i.readBoolean())
-        19 -> Message.Apps(List(i.count()) { i.app() })
+        19 -> Message.Apps(List(i.count()) { i.app() }, List(i.count()) { i.str() })
         83 -> Message.AppsRequest
         84 -> Message.Launch(i.str())
         85 -> Message.ShowDesktop
@@ -203,7 +241,26 @@ object Wire {
         92 -> Message.Gamepad(i.readInt(), i.readFloat(), i.readFloat(), i.readFloat(), i.readFloat(), i.readFloat(), i.readFloat())
         21 -> Message.ClipboardHistory(List(i.count()) { i.str() }, i.readBoolean())
         20 -> Message.Wallpaper(i.bytes())
-        else -> throw IOException("unknown message type $type")
+        26 -> Message.DrawFrame(i.readInt(), i.readBoolean(), i.bytes())
+        27 -> Message.DrawFont(i.str(), i.bytes())
+        95 -> Message.DrawFontRequest(i.str())
+        28 -> Message.Tray(List(i.count()) {
+            TrayItemInfo(i.str(), i.str(), i.str(), i.str(), i.readUnsignedByte(), i.readBoolean(), i.readBoolean())
+        })
+        29 -> Message.TrayMenu(i.str(), i.readInt(), List(i.count()) {
+            TrayMenuEntry(i.readInt(), i.readInt(), i.str(), i.str(), i.readUnsignedByte(), i.readBoolean(), i.readBoolean(), i.readBoolean())
+        })
+        30 -> Message.ShellUpdate(i.str(), i.str())
+        31 -> Message.AudioFormat(i.readInt(), i.readUnsignedByte())
+        32 -> Message.AudioData(i.bytes())
+        101 -> Message.AudioStream(i.readBoolean(), i.readBoolean())
+        102 -> Message.ScreenPointer(PointerAction.entries[i.readUnsignedByte()], i.readFloat(), i.readFloat(), i.readInt(), i.readFloat(), i.readFloat())
+        100 -> Message.ShellAction(i.str(), i.str(), i.str())
+        97 -> Message.TrayActivate(i.str(), i.readUnsignedByte())
+        98 -> Message.TrayMenuRequest(i.str(), i.readInt())
+        99 -> Message.TrayMenuClick(i.str(), i.readInt())
+        96 -> Message.Pen(i.readInt(), i.readFloat(), i.readFloat(), i.readFloat(), i.readFloat(), i.readFloat(), i.readUnsignedByte())
+        else -> Message.Unknown(type)
     }
 
     // ------------------------------------------------------------ field helpers
@@ -223,9 +280,11 @@ object Wire {
 
     private fun DataOutputStream.app(a: AppEntry) {
         str(a.id); str(a.name); str(a.genericName); str(a.icon); str(a.keywords)
+        writeInt(a.categories.size); a.categories.forEach { str(it) }
     }
 
-    private fun DataInputStream.app() = AppEntry(id = str(), name = str(), genericName = str(), icon = str(), keywords = str())
+    private fun DataInputStream.app() =
+        AppEntry(id = str(), name = str(), genericName = str(), icon = str(), keywords = str(), categories = List(count()) { str() })
 
     private fun DataOutputStream.termStyle(s: TermStyle) {
         str(s.fontFamily); writeFloat(s.fontSizePt); writeInt(s.foreground); writeInt(s.background)

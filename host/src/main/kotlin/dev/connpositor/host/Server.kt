@@ -73,12 +73,18 @@ class ClientConnection(
     private val tls: SSLContext,
     private val unauthenticated: AtomicInteger,
 ) {
-    private val address = raw.inetAddress.hostAddress
+    val address: String = raw.inetAddress.hostAddress
+
+    /** The laptop's network interface this device's connection comes in on (e.g. "wlan0"). */
+    val localInterface: String? by lazy { runCatching { java.net.NetworkInterface.getByInetAddress(raw.localAddress)?.name }.getOrNull() }
     private val log = Log("client $address")
     private lateinit var writer: FrameWriter
     private val queue = LinkedBlockingQueue<Message>()
     private val queuedVideoBytes = AtomicLong()
     private val awaitingKeyframe = ConcurrentHashMap.newKeySet<Int>()
+    private val queuedDrawBytes = AtomicLong()
+    /** Drawn windows whose frames were dropped: nothing more until a full repaint arrives. */
+    private val awaitingFullDraw = ConcurrentHashMap.newKeySet<Int>()
     private val lastKeyRequest = ConcurrentHashMap<Int, Long>()
     private val counted = AtomicBoolean(true)
     @Volatile private var open = true
@@ -116,6 +122,23 @@ class ClientConnection(
                 return
             }
             queuedVideoBytes.addAndGet(msg.data.size.toLong())
+        }
+        if (msg is Message.DrawFrame) {
+            // Frames build on each other: once one is dropped, the next usable one is a full repaint.
+            if (msg.wid in awaitingFullDraw) {
+                if (!msg.full) return
+                awaitingFullDraw -= msg.wid
+            }
+            if (queuedDrawBytes.get() > MAX_QUEUED_DRAW && !msg.full) {
+                awaitingFullDraw += msg.wid
+                val now = System.currentTimeMillis()
+                if (now - (lastKeyRequest[msg.wid] ?: 0) > 1000) {
+                    lastKeyRequest[msg.wid] = now
+                    hub.drawn.requestFull(msg.wid)
+                }
+                return
+            }
+            queuedDrawBytes.addAndGet(msg.data.size.toLong())
         }
         queue.add(msg)
     }
@@ -159,12 +182,16 @@ class ClientConnection(
                 writer.write(Message.NotPaired(hub.hostName()))
                 Thread.sleep(300)
                 return
+            } else if (hub.refuseAfterDisconnect(fingerprint)) {
+                writer.write(Message.Error("Disconnected on ${hub.hostName()}. Connect again when you need it."))
+                Thread.sleep(300)
+                return
             }
             if (counted.compareAndSet(true, false)) unauthenticated.decrementAndGet()
             reader.maxFrame = Wire.MAX_FRAME
             this.hello = hello
             raw.soTimeout = 0
-            log.info("connected: ${hello.deviceName} ${hello.widthPx}x${hello.heightPx} codecs=${hello.codecs} maxDecoders=${hello.maxDecoders} (${socket.session.protocol})")
+            log.info("connected: ${hello.deviceName} ${hello.widthPx}x${hello.heightPx} codecs=${hello.codecs} maxDecoders=${hello.maxDecoders}${if (hello.drawn) " draws" else ""} (${socket.session.protocol})")
             thread(name = "writer-${hello.deviceName}", isDaemon = true) { writeLoop() }
             hub.clientConnected(this)
             while (open) {
@@ -210,11 +237,16 @@ class ClientConnection(
         val now = System.currentTimeMillis()
         if (now - lastTrustCheck < 2000) return
         lastTrustCheck = now
-        if (!hub.trusted.contains(fingerprint)) {
-            log.info("'${hello.deviceName}' was unpaired on this computer; disconnecting")
-            runCatching { writer.write(Message.NotPaired(hub.hostName())) }
-            close()
-        }
+        if (!hub.trusted.contains(fingerprint)) unpaired()
+    }
+
+    /** The device is no longer trusted: tell it and end the session. */
+    fun unpaired() {
+        if (!open) return
+        log.info("'${hello.deviceName}' was unpaired on this computer; disconnecting")
+        // Not on the caller's thread: the write waits while the link is stuck.
+        thread(isDaemon = true) { runCatching { writer.write(Message.NotPaired(hub.hostName())) } }.join(1000)
+        close()
     }
 
     private fun writeLoop() {
@@ -222,6 +254,7 @@ class ClientConnection(
             while (open) {
                 val msg = queue.poll(1, TimeUnit.SECONDS) ?: continue
                 if (msg is Message.VideoFrame) queuedVideoBytes.addAndGet(-msg.data.size.toLong())
+                if (msg is Message.DrawFrame) queuedDrawBytes.addAndGet(-msg.data.size.toLong())
                 writer.write(msg, flush = queue.isEmpty())
             }
         } catch (e: Exception) {
@@ -235,9 +268,25 @@ class ClientConnection(
             is Message.Subscribe -> hub.subscribe(this, msg.wid)
             is Message.Unsubscribe -> hub.unsubscribe(this, msg.wid)
             is Message.WindowCommand -> hub.windowCommand(msg)
-            is Message.RequestKeyframe -> hub.video.requestKeyframe(msg.wid)
+            is Message.RequestKeyframe ->
+                if (hub.window(msg.wid)?.kind == dev.connpositor.protocol.WindowKind.DRAWN && hello.drawn) hub.drawn.requestFull(msg.wid)
+                else hub.video.requestKeyframe(msg.wid)
+            is Message.DrawFontRequest -> hub.files.workers.execute { hub.drawn.font(this, msg.path) }
             is Message.Pointer -> hub.input.pointer(msg)
             is Message.Touch -> hub.input.touch(msg)
+            is Message.Pen -> hub.input.pen(msg)
+            is Message.ScreenPointer -> hub.input.screenPointer(msg)
+            is Message.TrayActivate -> hub.files.workers.execute { hub.systemTray.activate(msg.key, msg.action) }
+            is Message.TrayMenuRequest -> hub.files.workers.execute {
+                send(Message.TrayMenu(msg.key, msg.parent, hub.systemTray.menu(msg.key, msg.parent)))
+            }
+            is Message.TrayMenuClick -> hub.files.workers.execute { hub.systemTray.click(msg.key, msg.id) }
+            is Message.ShellAction -> hub.shell.action(msg.topic, msg.action, msg.json)
+            is Message.AudioStream -> hub.files.workers.execute {
+                // Silencing the laptop changes its audio setup: not in view-only mode.
+                hub.audioStream.set(this, msg.on, msg.exclusive && !hub.config.viewOnly) { send(it) }
+            }
+            is Message.Unknown -> log.debug("skipped a message of unknown type ${msg.type} (a newer app)")
             is Message.Key -> hub.input.key(msg)
             is Message.Text -> hub.input.text(msg)
             is Message.TermInput -> hub.terms.input(msg.wid, msg.data)
@@ -253,7 +302,9 @@ class ClientConnection(
                 checkStillTrusted()
             }
             is Message.SetDesktop -> hub.setDesktop(msg.index)
-            is Message.AppsRequest -> hub.files.workers.execute { send(Message.Apps(Applications.launcherList())) }
+            is Message.AppsRequest -> hub.files.workers.execute {
+                send(Message.Apps(Applications.launcherList(), runCatching { PlasmaPanel.launcherFavorites() }.getOrDefault(emptyList())))
+            }
             is Message.Launch -> hub.files.workers.execute { hub.launch(msg.appId) }
             is Message.ShowDesktop -> hub.toggleShowDesktop()
             is Message.LauncherMenu -> hub.files.workers.execute { hub.launcherMenu() }
@@ -277,5 +328,8 @@ class ClientConnection(
     companion object {
         /** Roughly 300 ms of a 30 Mbps stream. */
         const val MAX_QUEUED_VIDEO = 1_200_000L
+
+        /** Drawn frames are small, except for new images; beyond this the link is behind. */
+        const val MAX_QUEUED_DRAW = 6_000_000L
     }
 }

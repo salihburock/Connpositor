@@ -1,0 +1,13 @@
+#!/bin/sh
+# Start a Qt application with the Connpositor Qt plugin, so a device can draw its windows itself
+# (same interface as on the computer) instead of receiving them as video:
+#
+#   connpositor-qt dolphin
+#
+# After install-host.sh, every Qt application started after your next login loads the plugin anyway;
+# this is for applications started before that, or from a shell without the session's environment.
+case ":${QT_PLUGIN_PATH:-}:" in
+    *":$HOME/.local/lib/qt6/plugins:"*) ;;
+    *) export QT_PLUGIN_PATH="$HOME/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}" ;;
+esac
+exec "$@"

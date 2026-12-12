@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22" width="22" height="22">
+  <!-- Like connpositor-tray.svg, with the front window filled: a device is connected. -->
+  <style type="text/css" id="current-color-scheme">.ColorScheme-Text { color: #232629; }</style>
+  <path class="ColorScheme-Text" fill="currentColor" d="M2,4H15V8H14V6H3V13H7V14H2Z"/>
+  <path class="ColorScheme-Text" fill="currentColor" fill-rule="evenodd" d="M8,9H20V18H8ZM12,11V16L16,13.5Z"/>
+</svg>

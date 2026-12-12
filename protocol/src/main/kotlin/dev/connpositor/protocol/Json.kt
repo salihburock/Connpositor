@@ -1,6 +1,6 @@
-package dev.connpositor.host
+package dev.connpositor.protocol
 
-/** Minimal JSON reader/writer for the KWin bridge and wincast events. */
+/** Minimal JSON reader/writer (KWin bridge and wincast events on the host; shell widget data between host and app). */
 object Json {
     fun parse(text: String): Any? = Parser(text).run { val v = value(); ws(); v }
 

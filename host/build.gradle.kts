@@ -20,6 +20,14 @@ dependencies {
     testImplementation(libs.junit)
 }
 
+tasks.test {
+    // Tests must never touch the settings, keys or plugin sockets of the person running them.
+    val xdg = layout.buildDirectory.dir("tmp/xdg").get().asFile
+    environment("XDG_CONFIG_HOME", "$xdg/config")
+    environment("XDG_RUNTIME_DIR", "$xdg/run")
+    doFirst { listOf("config", "run").forEach { xdg.resolve(it).mkdirs() } }
+}
+
 val probeScripts by tasks.registering(CreateStartScripts::class) {
     mainClass.set("dev.connpositor.host.ProbeClientKt")
     applicationName = "connpositor-probe"

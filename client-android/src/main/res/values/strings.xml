@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="key_capture_label">Connpositor keyboard shortcuts</string>
+    <string name="key_capture_summary">Alt+Tab and the Meta key go to the computer while Connpositor shows it</string>
+    <string name="key_capture_description">While Connpositor shows a computer and is in front, Alt+Tab, Alt+` and the Meta key (alone or with another key) from a hardware keyboard go to that computer instead of switching apps on this device. Every other key, and every key while Connpositor is not in front, goes on to Android as usual. Connpositor reads nothing on the screen and records no keys.</string>
+</resources>

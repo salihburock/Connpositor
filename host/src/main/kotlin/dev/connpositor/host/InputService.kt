@@ -6,6 +6,7 @@ import dev.connpositor.protocol.TouchAction
 import dev.connpositor.protocol.WindowKind
 import java.io.OutputStream
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 /**
  * Injects pointer, keyboard and touch input for video windows through the uinput helper.
@@ -18,6 +19,9 @@ class InputService(private val hub: Hub) {
     private var out: OutputStream? = null
     private var screen = 0 to 0
     private val activeTouches = HashSet<Int>()
+    private val keymap = HostKeymap { hub.kwin.remote("org.kde.keyboard", "/Layouts", KeyboardLayoutsIface::class.java) }
+    /** Held while typing text, which may switch the keyboard layout for a moment: keys wait for it. */
+    private val typing = Any()
 
     @Synchronized
     fun setScreen(w: Int, h: Int) {
@@ -101,12 +105,43 @@ class InputService(private val hub: Hub) {
         return true
     }
 
-    private fun ensureActive(hw: HostWindow): Boolean {
+    /** Windows that did not become active when asked, and when: they are not waited for again soon. */
+    private val unfocusable = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+
+    /**
+     * Whether a click, touch or pen stroke at screen point ([x], [y]) may go to [hw]: it is (made)
+     * the active window, or it does not take activation (some games and toolkits handle focus
+     * themselves) but nothing covers that point on the laptop, so the input lands on it as a real
+     * tap there would. Panels and popups never become active; input goes where they are.
+     */
+    private fun reaches(hw: HostWindow, x: Int, y: Int): Boolean {
+        if (hw.overlay) return true
+        val now = System.currentTimeMillis()
+        val refused = unfocusable[hw.wid]?.let { now - it < UNFOCUSABLE_MS } == true
+        if (!refused) {
+            if (ensureActive(hw, quiet = true)) {
+                unfocusable.remove(hw.wid)
+                return true
+            }
+            unfocusable[hw.wid] = now
+        }
+        val covered = hub.windows().any { o ->
+            o !== hw && o.shown && !o.minimized && o.stack > hw.stack &&
+                x in o.frame.x until o.frame.x + o.frame.w && y in o.frame.y until o.frame.y + o.frame.h
+        }
+        when {
+            covered -> log.warn("window ${hw.wid} did not become active and another one covers it there; input dropped")
+            !refused -> log.info("window ${hw.wid} does not take activation; input goes to it where nothing covers it")
+        }
+        return !covered
+    }
+
+    private fun ensureActive(hw: HostWindow, quiet: Boolean = false): Boolean {
         if (hw.active && !hw.minimized) return true
         if (hw.minimized) hub.kwin.unminimize(hw.key) else hub.kwin.activate(hw.key)
         val deadline = System.currentTimeMillis() + 500
         while (!(hw.active && !hw.minimized) && System.currentTimeMillis() < deadline) Thread.sleep(5)
-        if (!hw.active) log.warn("window ${hw.wid} did not become active; input dropped")
+        if (!hw.active && !quiet) log.warn("window ${hw.wid} did not become active; input dropped")
         return hw.active && !hw.minimized
     }
 
@@ -117,7 +152,7 @@ class InputService(private val hub: Hub) {
             PointerAction.MOVE -> send("move $x $y")
             PointerAction.DOWN -> {
                 // Panels and popups never become the active window; the click goes where they are.
-                if (!hw.overlay && !ensureActive(hw)) return
+                if (!reaches(hw, x, y)) return
                 if (!revealPanel(hw)) return
                 send("move $x $y")
                 send("btn ${m.button.takeIf { it != 0 } ?: BTN_LEFT} 1")
@@ -139,7 +174,7 @@ class InputService(private val hub: Hub) {
         val slot = m.pointerId.coerceIn(0, 9)
         when (m.action) {
             TouchAction.DOWN -> {
-                if (synchronized(activeTouches) { activeTouches.isEmpty() } && !hw.overlay && !ensureActive(hw)) return
+                if (synchronized(activeTouches) { activeTouches.isEmpty() } && !reaches(hw, x, y)) return
                 if (synchronized(activeTouches) { activeTouches.isEmpty() } && !revealPanel(hw)) return
                 synchronized(activeTouches) { activeTouches += slot }
                 send("touch $slot down $x $y")
@@ -152,11 +187,53 @@ class InputService(private val hub: Hub) {
         }
     }
 
+    /** Whether the pen's tip is down, and whether the stroke it started is being dropped. */
+    private var penTip = false
+    private var penDropped = false
+
+    /**
+     * A pen sample, for the helper's drawing tablet (pressure and tilt reach drawing applications;
+     * KWin turns the pen into pointer input for the others). A stroke activates its window first,
+     * as a click does; a stroke on a window that did not become active is dropped whole.
+     */
+    fun pen(m: Message.Pen) {
+        if (hub.config.viewOnly) return
+        if (m.flags and Message.Pen.IN == 0) {
+            penTip = false
+            penDropped = false
+            send("pen out")
+            return
+        }
+        val hw = target(m.wid) ?: return
+        val tip = m.flags and Message.Pen.TIP != 0
+        val (x, y) = toScreen(hw, m.x, m.y)
+        if (tip && !penTip) penDropped = !reaches(hw, x, y) || !revealPanel(hw)
+        penTip = tip
+        if (!tip) penDropped = false
+        if (penDropped) return
+        val pressure = if (tip) (m.pressure.coerceIn(0f, 1f) * 4095).roundToInt().coerceAtLeast(1) else 0
+        val tx = m.tiltX.roundToInt().coerceIn(-64, 63)
+        val ty = m.tiltY.roundToInt().coerceIn(-64, 63)
+        send("pen $x $y $pressure $tx $ty ${m.flags and 0x1f}")
+    }
+
+    /**
+     * The laptop's mouse moved like a touchpad (the device's trackpad): anywhere on the screen, with
+     * no window activated first; a click goes to whatever is under the pointer, as with a real mouse.
+     */
+    fun screenPointer(m: Message.ScreenPointer) {
+        if (hub.config.viewOnly) return
+        screenPointerCommands(m, hub.screenW, hub.screenH).forEach(::send)
+    }
+
     fun key(m: Message.Key) {
         val hw = target(m.wid) ?: return
         // Releases always go through so no key stays stuck; presses only reach the intended window.
-        if (m.down && !ensureActive(hw)) return
-        send("key ${m.code} ${if (m.down) 1 else 0}")
+        // Panels and popups never become the active window: keys typed while the tablet last
+        // touched one go where the laptop's focus is (the window a taskbar click activated, the
+        // launcher's search field), as on the laptop.
+        if (m.down && !hw.overlay && !ensureActive(hw)) return
+        synchronized(typing) { send("key ${m.code} ${if (m.down) 1 else 0}") }
     }
 
     /**
@@ -192,57 +269,93 @@ class InputService(private val hub: Hub) {
         send("reset")
     }
 
-    /** Type text through the virtual keyboard, assuming the host's first layout is US. */
     /**
      * Type terminal input bytes (UTF-8 text, control characters, common escape sequences) into a
      * native terminal window through the virtual keyboard, after making it active. Used for Konsole
-     * sessions shown as plain text whose Konsole refuses input over D-Bus. Characters without a key
-     * on the US layout are dropped.
+     * sessions shown as plain text whose Konsole refuses input over D-Bus. Characters no layout of
+     * the laptop has are dropped.
      */
     fun typeIntoWindow(hw: HostWindow, data: ByteArray) {
         if (hw.virtual || hub.config.viewOnly || hub.shownWindow(hw.wid) == null) return
         if (!ensureActive(hw)) return
-        fun tap(code: Int, vararg mods: Int) {
-            mods.forEach { send("key $it 1") }
-            send("key $code 1")
-            send("key $code 0")
-            mods.reversed().forEach { send("key $it 0") }
-        }
         val text = String(data, Charsets.UTF_8)
+        val taps = ArrayList<Tap>()
+        val layouts = Layouts.now(keymap)
         var i = 0
         while (i < text.length) {
             val ch = text[i]
             val seq = ESCAPES.entries.firstOrNull { text.startsWith(it.key, i) }
             when {
                 seq != null -> {
-                    tap(seq.value)
+                    taps += Tap(seq.value)
                     i += seq.key.length
                     continue
                 }
-                ch == '\r' || ch == '\n' -> tap(KEY_ENTER)
-                ch == '\t' -> tap(KEY_TAB)
-                ch == '\u007f' || ch == '\b' -> tap(KEY_BACKSPACE)
-                ch == '\u001b' -> tap(KEY_ESC)
-                ch.code in 1..26 -> UsKeymap.lookup('a' + (ch.code - 1))?.let { tap(it.first, KEY_LEFTCTRL) }
-                else -> UsKeymap.lookup(ch)?.let { (code, shift) -> if (shift) tap(code, KEY_LEFTSHIFT) else tap(code) }
-                    ?: log.debug("no key for '$ch'")
+                ch == '\u001b' -> taps += Tap(KEY_ESC)
+                ch.code in 1..26 && ch !in "\t\n\r\b" -> UsKeymap.lookup('a' + (ch.code - 1))?.let { taps += Tap(it.first, KEY_LEFTCTRL) }
+                else -> charTap(text.codePointAt(i), layouts)?.let { taps += it }
             }
-            i++
+            i += Character.charCount(text.codePointAt(i))
         }
+        play(taps, layouts.active)
     }
 
     fun text(m: Message.Text) {
         val hw = target(m.wid) ?: return
-        if (!ensureActive(hw)) return
-        for (ch in m.text) {
-            val (code, shift) = UsKeymap.lookup(ch) ?: run {
-                log.debug("no key for '${ch}'")
-                null
-            } ?: continue
-            if (shift) send("key $KEY_LEFTSHIFT 1")
-            send("key $code 1")
-            send("key $code 0")
-            if (shift) send("key $KEY_LEFTSHIFT 0")
+        if (!hw.overlay && !ensureActive(hw)) return // see key()
+        val layouts = Layouts.now(keymap)
+        play(m.text.codePoints().toArray().toList().mapNotNull { charTap(it, layouts) }, layouts.active)
+    }
+
+    /** A key press for typing: [code] with [mods] held, in keyboard layout [layout] (null: any). */
+    private class Tap(val code: Int, vararg val mods: Int, val layout: Int? = null)
+
+    /** The laptop's keyboard layouts and the active one, at the start of some typing. */
+    private class Layouts(val list: List<Pair<String, String>>, val active: Int) {
+        companion object {
+            fun now(keymap: HostKeymap): Layouts {
+                val list = keymap.layoutList() ?: listOf("us" to "")
+                return Layouts(list, if (list.size > 1) keymap.activeLayout().coerceIn(0, list.size - 1) else 0)
+            }
+        }
+    }
+
+    /** How to type one character: a key of its own (Enter, Tab...) or as a layout of the laptop has it. */
+    private fun charTap(cp: Int, layouts: Layouts): Tap? = when (cp) {
+        '\r'.code, '\n'.code -> Tap(KEY_ENTER)
+        '\t'.code -> Tap(KEY_TAB)
+        0x7f, '\b'.code -> Tap(KEY_BACKSPACE)
+        else -> keymap.strokes(cp, layouts.list, layouts.active).firstOrNull()?.let { s ->
+            val mods = listOfNotNull(KEY_LEFTSHIFT.takeIf { s.shift }, KEY_RIGHTALT.takeIf { s.altGr }).toIntArray()
+            Tap(s.code, *mods, layout = s.layout)
+        } ?: run {
+            log.debug("no key for U+${Integer.toHexString(cp)}")
+            null
+        }
+    }
+
+    /**
+     * Press [taps] in order. A character of another layout than [active] is typed by switching to
+     * that layout and back afterwards; the switch back waits until KWin has handled the keys (the
+     * helper gives no acknowledgement), as it would otherwise read them with the wrong layout.
+     */
+    private fun play(taps: List<Tap>, active: Int) = synchronized(typing) {
+        var current = active
+        for (t in taps) {
+            val want = t.layout ?: current
+            if (want != current) {
+                if (current != active) Thread.sleep(LAYOUT_SETTLE_MS)
+                if (!keymap.setLayout(want)) continue
+                current = want
+            }
+            t.mods.forEach { send("key $it 1") }
+            send("key ${t.code} 1")
+            send("key ${t.code} 0")
+            t.mods.reversed().forEach { send("key $it 0") }
+        }
+        if (current != active) {
+            Thread.sleep(LAYOUT_SETTLE_MS)
+            keymap.setLayout(active)
         }
     }
 
@@ -263,6 +376,11 @@ class InputService(private val hub: Hub) {
         const val KEY_TAB = 15
         const val KEY_BACKSPACE = 14
         const val KEY_ESC = 1
+        const val KEY_RIGHTALT = 100
+        /** How long a window that refused activation is not asked again (each ask waits 500 ms). */
+        const val UNFOCUSABLE_MS = 10_000L
+        /** How long KWin gets for keys typed in a borrowed layout before the layout is switched back. */
+        const val LAYOUT_SETTLE_MS = 60L
 
         /** Escape sequences a terminal client sends for special keys (normal and application mode). */
         private val ESCAPES = linkedMapOf(
@@ -303,4 +421,18 @@ object UsKeymap {
     }
 
     fun lookup(c: Char) = map[c]
+}
+
+/** The input helper's commands for [m] on a screen of [sw] × [sh] pixels (see [InputService.screenPointer]). */
+internal fun screenPointerCommands(m: Message.ScreenPointer, sw: Int, sh: Int): List<String> {
+    val x = (m.x.coerceIn(0f, 1f) * (sw.coerceAtLeast(1) - 1)).roundToInt()
+    val y = (m.y.coerceIn(0f, 1f) * (sh.coerceAtLeast(1) - 1)).roundToInt()
+    // Only mouse buttons (left … task); anything else is a left click.
+    val button = m.button.takeIf { it in 0x110..0x117 } ?: 0x110
+    return listOf("move $x $y") + when (m.action) {
+        PointerAction.DOWN -> listOf("btn $button 1")
+        PointerAction.UP -> listOf("btn $button 0")
+        PointerAction.SCROLL -> listOf("wheel ${(m.scrollY * 120).roundToInt()} ${(m.scrollX * 120).roundToInt()}")
+        PointerAction.MOVE -> emptyList()
+    }
 }

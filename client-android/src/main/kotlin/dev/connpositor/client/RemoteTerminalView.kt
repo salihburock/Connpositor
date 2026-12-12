@@ -57,6 +57,7 @@ class RemoteTerminalView(
     private var closed = false
     private val backlog = ArrayList<ByteArray>()
     private val filter = TermStreamFilter()
+    private val shortcuts = DesktopShortcuts { code, down -> conn.send(Message.GlobalKey(code, down)) }
     private val closedPaint = Paint().apply { color = Color.LTGRAY; textSize = 36f; isAntiAlias = true }
 
     private val output = object : TerminalOutput() {
@@ -137,6 +138,7 @@ class RemoteTerminalView(
             else {
                 emu.append(data, data.size)
                 if (topRow != 0 && !emu.isAlternateBufferActive) topRow = 0
+                TerminalCursor.row[wid] = (emu.cursorRow + 1f) / emu.mRows.coerceAtLeast(1)
                 invalidate()
             }
         }
@@ -312,15 +314,50 @@ class RemoteTerminalView(
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event)
+                when (event.action) {
+                    KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
+                    KeyEvent.ACTION_UP -> onKeyUp(event.keyCode, event)
+                }
                 return true
             }
         }
     }
 
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        shortcuts.handle(event) || super.onKeyUp(keyCode, event)
+
+    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+        if (KeyRepeats.drop(event)) return true
+        KeyTrace.note("preime", event)
+        // Keys that are not text skip the input method (see skipsInputMethod); a key this view
+        // leaves alone (a press that is no terminal input) still goes the usual way.
+        if (event.skipsInputMethod() && emulator != null) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (onKeyDown(event.keyCode, event)) return true
+                KeyEvent.ACTION_UP -> {
+                    onKeyUp(event.keyCode, event)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEventPreIme(event)
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        if (gainFocus) KeyboardFocus.wid = wid
+        if (!gainFocus) shortcuts.releaseAll()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) shortcuts.releaseAll()
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val emu = emulator ?: return super.onKeyDown(keyCode, event)
         if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyDown(keyCode, event)
+        if (shortcuts.handle(event)) return true
+        val emu = emulator ?: return super.onKeyDown(keyCode, event)
         var mods = 0
         if (event.isCtrlPressed) mods = mods or KeyHandler.KEYMOD_CTRL
         if (event.isAltPressed) mods = mods or KeyHandler.KEYMOD_ALT

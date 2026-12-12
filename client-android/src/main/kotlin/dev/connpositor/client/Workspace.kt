@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -54,7 +56,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.platform.testTag
 import dev.connpositor.protocol.Message
 import dev.connpositor.protocol.Rect
 import dev.connpositor.protocol.WindowAction
@@ -101,9 +106,41 @@ fun Workspace(
     var showStats by remember { mutableStateOf(false) }
     // A window shown full-screen on the tablet only; the host window keeps its geometry.
     var focused by remember(initialFocus) { mutableStateOf(initialFocus) }
+    // ⛶ follows the laptop's active window, so a switch made there shows here too: Alt+Tab or
+    // Meta+1 typed on this device, a click on the laptop, a dialog opening, a task on another desktop.
+    var focusMode by remember(initialFocus) { mutableStateOf(initialFocus != null) }
+    val activeWid = windows.values.firstOrNull { it.active && !it.minimized && !it.overlay && !it.virtual }?.wid
+    val lastActive = remember { mutableStateOf(activeWid) }
+    LaunchedEffect(activeWid) {
+        // Typing follows the laptop's active window, as its keyboard does (also the one active when
+        // this device connects): a Konsole opened with Ctrl+Alt+T, or the window that became active
+        // when a terminal closed, gets the keys.
+        if (activeWid != null) KeyboardFocus.wid = activeWid
+        if (activeWid == lastActive.value) return@LaunchedEffect
+        lastActive.value = activeWid
+        if (focusMode && activeWid != null) focused = activeWid
+    }
+    // The focused window went away (closed, or left with a desktop switch) and no other became
+    // active in the meantime: back to the whole desktop.
+    LaunchedEffect(focusMode, focused == null) {
+        if (focusMode && focused == null) {
+            kotlinx.coroutines.delay(1500)
+            if (focused == null) focusMode = false
+        }
+    }
     val currentTouchMode by rememberUpdatedState(touchMode)
 
     var launcherOpen by remember { mutableStateOf(false) }
+    val prefsContext = androidx.compose.ui.platform.LocalContext.current
+    var taskbar by remember { mutableStateOf(TaskbarMode.load(prefsContext)) }
+    val penPrefs = remember { prefsContext.getSharedPreferences("connpositor", android.content.Context.MODE_PRIVATE) }
+    var penTablet by remember { mutableStateOf(penPrefs.getBoolean("penTablet", true)) }
+    RemoteWindowView.penAsTablet = penTablet
+    val changeTaskbar: (TaskbarMode) -> Unit = { taskbar = it; it.save(prefsContext) }
+    // With the laptop's panel as the taskbar, the bottom one is docked under the desktop (full width).
+    val dockedPanel = if (taskbar == TaskbarMode.PLASMA) {
+        windows.values.filter { it.layer == WindowInfo.LAYER_PANEL && !it.minimized }.maxByOrNull { it.frame.y }
+    } else null
 
     // Sidebars with shortcut buttons or a game controller, in the space beside the desktop.
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -128,14 +165,29 @@ fun Workspace(
     // Leaving the controller preset must not leave a button or stick held on the laptop.
     LaunchedEffect(sidebars.preset.gamepad) { if (!sidebars.preset.gamepad) conn.gamepad.neutral() }
 
-    Box(Modifier.fillMaxSize()) {
+    // The app draws edge to edge, so Android does not resize it for the on-screen keyboard. Nothing
+    // shrinks for it: the desktop slides up so the typing line shows above it, and a scrollbar
+    // beside the desktop shows the rest (see KeyboardPan). The keyboard simply covers the taskbar.
+    val imeBottom = KeyboardInsets.forTests ?: WindowInsets.ime.getBottom(LocalDensity.current)
+    val keyboardUp = imeBottom > 0
+    LaunchedEffect(keyboardUp) { if (!keyboardUp) KeyboardPan.manual = null }
+    var areaBottom by remember { mutableFloatStateOf(0f) }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+    val rootH = constraints.maxHeight
     Column(Modifier.fillMaxSize().background(Color.Black)) {
       BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-        val sideW = sidebarWidth(sidebars.mode, maxWidth, maxHeight - TITLE_HEIGHT, screen)
-        Row(Modifier.fillMaxSize()) {
+        // Portrait: the desktop goes to the bottom (next to the keyboard and taskbar) and the space
+        // it leaves above gets a trackpad, mouse buttons and the shortcut buttons. Not while typing.
+        val deckContent = focused?.let { windows[it]?.client } ?: screen
+        val deckH = if (keyboardUp) 0.dp else deckHeight(sidebars.mode, maxWidth, maxHeight - TITLE_HEIGHT, deckContent)
+        val sideW = sidebarWidth(sidebars.mode, maxWidth, maxHeight - deckH - TITLE_HEIGHT, screen)
+        Column(Modifier.fillMaxSize()) {
+        if (deckH > 0.dp) ControlDeck(conn, sidebars.preset, sidebarActions, screen, Modifier.height(deckH))
+        Row(Modifier.weight(1f).fillMaxWidth()) {
         if (sideW > 0.dp) SidebarColumn(conn, sidebars, Side.LEFT, sideW, sidebarActions, updateSidebars) { editorOpen = true }
         BoxWithConstraints(
             Modifier.weight(1f).fillMaxHeight().background(WALLPAPER)
+                .onGloballyPositioned { areaBottom = it.positionInRoot().y + it.size.height }
                 .desktopSwipe(onSwipe = { step -> switchDesktop(step) }),
         ) {
             val density = LocalDensity.current
@@ -146,6 +198,26 @@ fun Workspace(
             val scale = minOf(areaW / sw, areaH / sh)
             val originX = (areaW - sw * scale) / 2
             val originY = with(density) { TITLE_HEIGHT.toPx() } + (areaH - sh * scale) / 2
+            val titleH = with(density) { TITLE_HEIGHT.toPx() }
+            val focusedInfo = focused?.let { windows[it] }
+            // In focus mode the window is laid out as if the host client area filled the tablet.
+            val focusFit = focusedInfo?.let { focusLayout(areaW, areaH, titleH, it.client) }
+
+            // The keyboard covers the bottom of this area: the content moves up by `pan`.
+            val overlap = if (keyboardUp) (areaBottom - (rootH - imeBottom)).coerceIn(0f, areaH + titleH) else 0f
+            val visibleBottom = areaH + titleH - overlap
+            val (pan, maxPan) = if (overlap <= 0f) 0f to 0f else {
+                val s = focusFit?.scale ?: scale
+                val oy = focusFit?.originY ?: originY
+                val contentBottom = if (focusedInfo != null) oy + (focusedInfo.client.y + focusedInfo.client.h) * s else originY + sh * scale
+                // Typing goes to the ⛶ window, else to the laptop's active window: its cursor line or its bottom.
+                val target = focusedInfo ?: activeWid?.let { windows[it] }?.takeIf { !it.minimized }
+                val typingY = target?.let { t ->
+                    val row = if (t.kind == WindowKind.TERMINAL) TerminalCursor.row[t.wid] else null
+                    oy + (t.client.y + (row ?: 1f) * t.client.h) * s
+                }
+                keyboardPan(typingY, contentBottom, visibleBottom, with(density) { 12.dp.toPx() }, KeyboardPan.manual)
+            }
 
             // The laptop's wallpaper over the area of its screen, like Plasma's "scaled and cropped".
             wallpaper?.let { bmp ->
@@ -153,60 +225,111 @@ fun Workspace(
                     bmp.asImageBitmap(), contentDescription = null,
                     contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                     modifier = Modifier
-                        .offset { IntOffset(originX.roundToInt(), originY.roundToInt()) }
+                        .offset { IntOffset(originX.roundToInt(), (originY - pan).roundToInt()) }
                         .size(with(density) { (sw * scale).toDp() }, with(density) { (sh * scale).toDp() }),
                 )
             }
-            val visible = windows.values.filter { !it.minimized }.sortedBy { it.stack }
+            // Plasma's panel is drawn here unless Connpositor's taskbar replaces it, or it is docked below.
+            val shown = windows.values.filter {
+                when (taskbar) {
+                    TaskbarMode.APP -> it.layer != WindowInfo.LAYER_PANEL
+                    TaskbarMode.PLASMA -> it.wid != dockedPanel?.wid
+                    TaskbarMode.BOTH -> true
+                }
+            }
+            val visible = shown.filter { !it.minimized }.sortedBy { it.stack }
             // Only video windows that can actually be seen get a live decoder (top-most first, up to
-            // the device's limit); covered ones and the rest show a placeholder.
-            val live = liveVideoWindows(windows.values, screen, maxDecoders, decoderPixels)
+            // the device's limit); covered ones and the rest show a placeholder. The docked panel has one.
+            val live = liveVideoWindows(shown, screen, maxDecoders - if (dockedPanel != null) 1 else 0, decoderPixels)
 
-            if (focused != null && focused !in windows) focused = null
+            if (focused != null && focused !in windows) focused = activeWid.takeIf { focusMode }
             visible.forEachIndexed { z, w ->
                 // Keyed by window id so each window keeps its own views when the stacking order changes.
                 key(w.wid) {
                     val isFocused = w.wid == focused
-                    if (focused == null || isFocused) {
-                        // In focus mode the window is laid out as if the host client area filled the tablet.
-                        val fScale = if (isFocused) minOf(areaW / w.client.w.coerceAtLeast(1), areaH / w.client.h.coerceAtLeast(1)) else scale
-                        val fOriginX = if (isFocused) (areaW - w.client.w * fScale) / 2 - w.client.x * fScale else originX
-                        val fOriginY = if (isFocused) with(density) { TITLE_HEIGHT.toPx() } + (areaH - w.client.h * fScale) / 2 - w.client.y * fScale else originY
+                    // Popups (menus, the launcher, the tray's) show over a ⛶ window as well: those that
+                    // open on it where they are on it, the others (the panel's) where they are on the
+                    // scaled desktop.
+                    val popupOver = focusedInfo != null && !isFocused && w.layer == WindowInfo.LAYER_POPUP
+                    if (focused == null || isFocused || popupOver) {
+                        val f = focusedInfo
+                        val zoom = f != null && (isFocused || popupOver && f.frame.contains(w.frame.x + w.frame.w / 2, w.frame.y + w.frame.h / 2))
+                        val fl = if (zoom) focusFit else null
+                        val fScale = fl?.scale ?: scale
+                        val fOriginX = fl?.originX ?: originX
+                        val fOriginY = fl?.originY ?: originY
                         WindowFrame(
                             conn = conn,
                             info = w,
                             scale = fScale,
                             originX = fOriginX,
-                            originY = fOriginY,
-                            z = if (isFocused) 1000f else z.toFloat(),
-                            live = w.kind != WindowKind.VIDEO || w.wid in live || isFocused,
+                            originY = fOriginY - pan,
+                            z = if (isFocused) 1000f else if (popupOver) 1001f + z else z.toFloat(),
+                            live = !w.needsDecoder() || w.wid in live || isFocused || popupOver,
                             touchMode = { currentTouchMode },
                             showStats = showStats,
                             focused = isFocused,
-                            onToggleFocus = { focused = if (isFocused) null else w.wid },
+                            screen = screen,
+                            onToggleFocus = {
+                                focused = if (isFocused) null else w.wid
+                                focusMode = focused != null
+                            },
                         )
                     }
                 }
             }
+            // Where a window dragged to an edge will tile.
+            SnapUi.preview?.let { r ->
+                Box(
+                    Modifier.zIndex(2000f).offset { IntOffset((originX + r.x * scale).roundToInt(), (originY - pan + r.y * scale).roundToInt()) }
+                        .size(with(density) { (r.w * scale).toDp() }, with(density) { (r.h * scale).toDp() })
+                        .clip(RoundedCornerShape(6.dp)).background(BreezeDark.accent.copy(alpha = 0.18f))
+                        .border(2.dp, BreezeDark.accent, RoundedCornerShape(6.dp))
+                        .testTag("snap-preview"),
+                )
+            }
+            // The laptop's pointer while the trackpad moves it (the window pictures do not show it).
+            if (deckH > 0.dp && VirtualPointer.x >= 0) {
+                val (px, py) = if (focusFit != null) {
+                    focusFit.originX + VirtualPointer.x * focusFit.scale to focusFit.originY + VirtualPointer.y * focusFit.scale
+                } else originX + VirtualPointer.x * scale to originY + VirtualPointer.y * scale
+                PointerArrow(Modifier.zIndex(3000f).offset { IntOffset(px.roundToInt(), (py - pan).roundToInt()) })
+            }
+            if (maxPan > 1f) {
+                val contentRight = if (focusFit != null && focusedInfo != null) focusFit.originX + (focusedInfo.client.x + focusedInfo.client.w) * focusFit.scale
+                else originX + sw * scale
+                KeyboardScrollbar(pan, maxPan, visibleBottom, areaW, contentRight)
+            }
         }
         if (sideW > 0.dp) SidebarColumn(conn, sidebars, Side.RIGHT, sideW, sidebarActions, updateSidebars) { editorOpen = true }
         }
+        }
       }
-        Panel(
-            conn = conn,
-            windows = windows.values,
-            desktops = desktops,
-            touchMode = touchMode,
-            onTouchModeChange = onTouchModeChange,
-            rtt = rtt,
-            showStats = showStats,
-            onToggleStats = { showStats = !showStats },
-            onDisconnect = onDisconnect,
-            onOpenLauncher = { conn.send(Message.LauncherMenu) },
-            onOpenAppList = { launcherOpen = true },
+        val menu = ConnpositorMenuState(
+            taskbar = taskbar, onTaskbarChange = changeTaskbar,
+            touchMode = touchMode, onTouchModeChange = onTouchModeChange,
+            showStats = showStats, onToggleStats = { showStats = !showStats },
+            onDisconnect = onDisconnect, onOpenSidebars = { editorOpen = true }, onOpenApps = { launcherOpen = true },
+            penTablet = penTablet,
+            onPenTabletChange = { on -> penTablet = on; penPrefs.edit().putBoolean("penTablet", on).apply() },
         )
+        if (taskbar == TaskbarMode.PLASMA) {
+            PlasmaDock(conn, dockedPanel, { currentTouchMode }, showStats, menu)
+        } else {
+            Panel(
+                conn = conn,
+                windows = windows.values,
+                desktops = desktops,
+                rtt = rtt,
+                menu = menu,
+                onOpenLauncher = { conn.send(Message.LauncherMenu) },
+                onOpenAppList = { launcherOpen = true },
+            )
+        }
     }
     if (launcherOpen) Launcher(conn, onClose = { launcherOpen = false })
+    NotificationPopups(conn)
+    TrayWidgetPopup(conn)
     if (editorOpen) SidebarEditor(conn, sidebars, updateSidebars, onClose = { editorOpen = false })
     if (clipboardOpen) ClipboardDialog(conn, onClose = { clipboardOpen = false })
     }
@@ -280,6 +403,7 @@ private fun WindowFrame(
     showStats: Boolean,
     focused: Boolean,
     onToggleFocus: () -> Unit,
+    screen: Rect = Rect(0, 0, 0, 0),
 ) {
     val density = LocalDensity.current
     val titlePx = with(density) { TITLE_HEIGHT.toPx() }
@@ -322,6 +446,12 @@ private fun WindowFrame(
     }
 
     val activate = { if (!currentInfo.active) conn.send(Message.WindowCommand(currentInfo.wid, WindowAction.ACTIVATE)) }
+    var windowMenu by remember { mutableStateOf(false) }
+    val shellState by conn.shell.collectAsState()
+    val currentShell by rememberUpdatedState(shellState)
+    val currentScreen by rememberUpdatedState(screen)
+    /** KWin's state of this window ("windows" topic). */
+    fun currentState(): Map<String, Any?> = currentShell["windows"]?.obj(currentInfo.wid.toString()) ?: emptyMap()
 
     Box(Modifier.zIndex(z).offset { IntOffset(x.roundToInt(), titleY.roundToInt()) }) {
         Column(
@@ -338,27 +468,65 @@ private fun WindowFrame(
                     .fillMaxWidth()
                     .height(with(density) { (y - titleY).coerceAtLeast(titlePx * 0.6f).toDp() })
                     .background(if (info.active) BreezeDark.titleActive else BreezeDark.titleInactive)
+                    .testTag("titlebar-${info.wid}")
                     .pointerInput(info.wid, focused) {
                         if (focused) return@pointerInput
+                        // Dragging to a screen edge tiles the window, with KWin's zones (and an outline
+                        // of where it goes); elsewhere the window moves there.
+                        var zone: String? = null
+                        val edge = maxOf(20f, 40.dp.toPx() / currentScale)
                         detectDragGestures(
                             onDragStart = { activate() },
-                            onDragEnd = { sendGeometry() },
+                            onDragEnd = {
+                                SnapUi.preview = null
+                                val z = zone
+                                zone = null
+                                when {
+                                    z == "Maximize" -> {
+                                        if (currentState().num("maximized").toInt() != 3) conn.send(Message.WindowCommand(currentInfo.wid, WindowAction.TOGGLE_MAXIMIZE))
+                                        dragDx = 0f; dragDy = 0f
+                                    }
+                                    z != null -> {
+                                        conn.shellAction("windows", "quickTile", mapOf("wid" to currentInfo.wid, "mode" to z))
+                                        dragDx = 0f; dragDy = 0f
+                                    }
+                                    else -> sendGeometry()
+                                }
+                            },
+                            onDragCancel = { SnapUi.preview = null; zone = null },
                         ) { change, amount ->
                             change.consume()
                             dragDx += amount.x / currentScale
                             dragDy += amount.y / currentScale
+                            val f = currentInfo.frame
+                            val px = f.x + dragDx + change.position.x / currentScale
+                            val py = f.y + dragDy
+                            zone = snapZone(px, py, currentScreen, edge).takeIf { currentState().flag("resizeable") || it == "Maximize" }
+                            SnapUi.preview = zone?.let { snapRect(it, currentScreen) }
                         }
                     }
                     .pointerInput(info.wid) {
                         detectTapGestures(
                             onTap = { activate() },
                             onDoubleTap = { conn.send(Message.WindowCommand(currentInfo.wid, WindowAction.TOGGLE_MAXIMIZE)) },
+                            // KWin's window operations menu (right click on a title bar).
+                            onLongPress = { windowMenu = true },
                         )
                     }
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(kindBadge(info.kind), color = BreezeDark.accent, fontSize = 11.sp)
+                // Breeze's menu button (the window's icon): KWin's window operations menu.
+                Box {
+                    Box(
+                        Modifier.size(24.dp).clip(RoundedCornerShape(4.dp)).clickable { windowMenu = true }.testTag("window-menu-${info.wid}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (info.icon.isNotEmpty()) HostIcon(conn, info.icon, 18.dp, fallback = kindBadge(info.kind))
+                        else Text(kindBadge(info.kind), color = BreezeDark.accent, fontSize = 11.sp)
+                    }
+                    WindowMenu(conn, info, windowMenu) { windowMenu = false }
+                }
                 Spacer(Modifier.width(6.dp))
                 Text(
                     info.title, color = if (info.active) BreezeDark.text else BreezeDark.dim, fontSize = 12.sp,
@@ -424,44 +592,89 @@ private fun WindowContent(
         onDispose { if (live) conn.send(Message.Unsubscribe(info.wid)) }
     }
     if (!live) {
-        Box(Modifier.fillMaxSize().background(BreezeDark.view), contentAlignment = Alignment.Center) {
-            Text("Paused (decoder limit) — raise to stream", color = BreezeDark.dim, fontSize = 12.sp)
+        // Taps stay here: passed on, they reached the window below, which on the laptop is under
+        // this one (a tap on a paused panel clicked the panel there, unseen). A window is raised
+        // (and streams again); a panel or popup just takes the tap.
+        Box(
+            Modifier.fillMaxSize().background(BreezeDark.view).pointerInput(info.wid, info.overlay) {
+                detectTapGestures { if (!info.overlay) conn.send(Message.WindowCommand(info.wid, WindowAction.ACTIVATE)) }
+            },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (info.overlay) "Paused (decoder limit)" else "Paused (decoder limit): tap to raise", color = BreezeDark.dim, fontSize = 12.sp, maxLines = 1)
         }
         return
     }
     when (info.kind) {
-        WindowKind.VIDEO -> {
-            var stats by remember { mutableStateOf("") }
-            var view by remember { mutableStateOf<VideoWindowView?>(null) }
-            AndroidView(
-                factory = { ctx -> VideoWindowView(ctx, conn, info.wid, touchMode).also { view = it } },
-                modifier = Modifier.fillMaxSize(),
-                onRelease = { it.detach() },
-            )
-            if (showStats) {
-                LaunchedEffect(info.wid) {
-                    while (true) {
-                        stats = view?.decodeStats() ?: ""
-                        delay(500)
-                    }
-                }
-                Text(stats, color = Color.Yellow, fontSize = 10.sp, modifier = Modifier.background(Color(0x99000000)).padding(4.dp))
-            }
-            if (!info.overlay) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
-                Text(
-                    "⌨", color = BreezeDark.dim, fontSize = 16.sp,
-                    modifier = Modifier.padding(4.dp).clip(RoundedCornerShape(4.dp)).background(Color(0x66000000))
-                        .clickable { view?.showKeyboard() }.padding(horizontal = 6.dp),
-                )
-            }
-        }
+        WindowKind.VIDEO -> VideoContent(conn, info, touchMode, showStats)
+        // Drawing glyphs needs Android 12: older devices get drawn windows as video from the host.
+        WindowKind.DRAWN -> if (android.os.Build.VERSION.SDK_INT >= 31) DrawnContent(conn, info, touchMode, showStats)
+            else VideoContent(conn, info, touchMode, showStats)
         WindowKind.TERMINAL -> AndroidView(
             factory = { ctx -> RemoteTerminalView(ctx, conn, info.wid, clientOwned = info.virtual) },
+            update = { v -> v.takeKeyboardFocus(info.wid) },
             modifier = Modifier.fillMaxSize(),
             onRelease = { it.detach() },
         )
         WindowKind.FILES -> FilesWindow(conn, info.wid, scale)
         WindowKind.WEB -> WebWindow(conn, info.wid)
+    }
+}
+
+@Composable
+private fun VideoContent(conn: HostConnection, info: WindowInfo, touchMode: () -> TouchMode, showStats: Boolean) {
+    var stats by remember { mutableStateOf("") }
+    var view by remember { mutableStateOf<VideoWindowView?>(null) }
+    AndroidView(
+        factory = { ctx -> VideoWindowView(ctx, conn, info.wid, touchMode).also { view = it } },
+        update = { v -> if (!info.overlay) v.takeKeyboardFocus(info.wid) },
+        modifier = Modifier.fillMaxSize(),
+        onRelease = { it.detach() },
+    )
+    if (showStats) {
+        LaunchedEffect(info.wid) {
+            while (true) {
+                stats = view?.decodeStats() ?: ""
+                delay(500)
+            }
+        }
+        Text(stats, color = Color.Yellow, fontSize = 10.sp, modifier = Modifier.background(Color(0x99000000)).padding(4.dp))
+    }
+    if (!info.overlay) KeyboardButton { view?.showKeyboard() }
+}
+
+/** A Qt application's window drawn here from its own drawing calls (same look as on the laptop). */
+@androidx.annotation.RequiresApi(31)
+@Composable
+private fun DrawnContent(conn: HostConnection, info: WindowInfo, touchMode: () -> TouchMode, showStats: Boolean) {
+    var stats by remember { mutableStateOf("") }
+    var view by remember { mutableStateOf<DrawnWindowView?>(null) }
+    AndroidView(
+        factory = { ctx -> DrawnWindowView(ctx, conn, info.wid, touchMode).also { view = it } },
+        update = { v -> if (!info.overlay) v.takeKeyboardFocus(info.wid) },
+        modifier = Modifier.fillMaxSize(),
+        onRelease = { it.detach() },
+    )
+    if (showStats) {
+        LaunchedEffect(info.wid) {
+            while (true) {
+                stats = view?.stats() ?: ""
+                delay(500)
+            }
+        }
+        Text(stats, color = Color.Yellow, fontSize = 10.sp, modifier = Modifier.background(Color(0x99000000)).padding(4.dp))
+    }
+    if (!info.overlay) KeyboardButton { view?.showKeyboard() }
+}
+
+@Composable
+private fun KeyboardButton(onClick: () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
+        Text(
+            "⌨", color = BreezeDark.dim, fontSize = 16.sp,
+            modifier = Modifier.padding(4.dp).clip(RoundedCornerShape(4.dp)).background(Color(0x66000000))
+                .clickable(onClick = onClick).padding(horizontal = 6.dp),
+        )
     }
 }
 
@@ -510,6 +723,172 @@ private fun kindBadge(kind: WindowKind) = when (kind) {
     WindowKind.TERMINAL -> "›_"
     WindowKind.FILES -> "▦"
     WindowKind.WEB -> "◍"
+    WindowKind.DRAWN -> "✎"
 }
 
+/**
+ * The laptop's Plasma panel as the taskbar: docked under the desktop at the full width (so also in
+ * ⛶), its popups (the launcher, the tray's) showing over the desktop as on the laptop. Connpositor's
+ * own controls are in the menu at its end.
+ */
+@Composable
+private fun PlasmaDock(conn: HostConnection, info: WindowInfo?, touchMode: () -> TouchMode, showStats: Boolean, menu: ConnpositorMenuState) {
+    Row(Modifier.fillMaxWidth().background(BreezeDark.window), verticalAlignment = Alignment.CenterVertically) {
+        BoxWithConstraints(Modifier.weight(1f)) {
+            if (info == null) {
+                Box(Modifier.fillMaxWidth().height(PANEL_HEIGHT), contentAlignment = Alignment.CenterStart) {
+                    Text("  No Plasma panel on the laptop's current desktop", color = BreezeDark.dim, fontSize = 12.sp)
+                }
+            } else {
+                val density = LocalDensity.current
+                val scale = constraints.maxWidth.toFloat() / info.client.w.coerceAtLeast(1)
+                Box(
+                    Modifier.fillMaxWidth().height(with(density) { (info.client.h * scale).toDp() })
+                        .clip(RoundedCornerShape(with(density) { (OVERLAY_RADIUS * scale).toDp() })),
+                ) {
+                    key(info.wid) { WindowContent(conn, info, live = true, touchMode = touchMode, scale = scale, showStats = showStats) }
+                }
+            }
+        }
+        ConnpositorMenu(conn, menu, full = true)
+    }
+}
+
+private fun Rect.contains(px: Int, py: Int) = px in x until x + w && py in y until y + h
+
+/** Shown as video here: video windows, and drawn ones on devices that cannot draw them. */
+private fun WindowInfo.needsDecoder() =
+    kind == WindowKind.VIDEO || kind == WindowKind.DRAWN && android.os.Build.VERSION.SDK_INT < 31
+
 private val WALLPAPER = Brush.linearGradient(listOf(Color(0xFF1B2838), Color(0xFF0F1A24), Color(0xFF152B36)))
+
+/** Where a dragged window would tile (KWin's quick tiling zones), shown as an outline over the desktop. */
+object SnapUi {
+    var preview by mutableStateOf<Rect?>(null)
+}
+
+/**
+ * KWin's quick tiling zone at host point ([x], [y]) (window.cpp checkQuickTilingMaximizationZones):
+ * the left or right edge (corners in its top or bottom quarter), maximizing at the top; [edge] is
+ * the zone's width in host pixels (KWin's 20, wider for a finger).
+ */
+internal fun snapZone(x: Float, y: Float, screen: Rect, edge: Float): String? {
+    if (screen.w <= 0 || screen.h <= 0) return null
+    val corner = screen.h * 0.25f
+    val side = when {
+        x <= screen.x + edge -> "Left"
+        x >= screen.x + screen.w - edge -> "Right"
+        else -> null
+    }
+    if (side != null) return when {
+        y <= screen.y + corner -> "Top$side"
+        y >= screen.y + screen.h - corner -> "Bottom$side"
+        else -> side
+    }
+    return if (y <= screen.y + edge / 2) "Maximize" else null
+}
+
+/** The screen area a quick tiling zone gives the window (host coordinates). */
+internal fun snapRect(zone: String, s: Rect): Rect {
+    val hw = s.w / 2
+    val hh = s.h / 2
+    return when (zone) {
+        "Left" -> Rect(s.x, s.y, hw, s.h)
+        "Right" -> Rect(s.x + hw, s.y, s.w - hw, s.h)
+        "TopLeft" -> Rect(s.x, s.y, hw, hh)
+        "TopRight" -> Rect(s.x + hw, s.y, s.w - hw, hh)
+        "BottomLeft" -> Rect(s.x, s.y + hh, hw, s.h - hh)
+        "BottomRight" -> Rect(s.x + hw, s.y + hh, s.w - hw, s.h - hh)
+        else -> s
+    }
+}
+
+/**
+ * KWin's window operations menu (useractions.cpp) for a window: desktops, tiling, maximize,
+ * minimize, keep above, and under More the rest; entries only where the window allows them.
+ */
+@Composable
+private fun WindowMenu(conn: HostConnection, info: WindowInfo, expanded: Boolean, onClose: () -> Unit) {
+    val shell by conn.shell.collectAsState()
+    val desktops by conn.desktops.collectAsState()
+    val st = shell["windows"]?.obj(info.wid.toString()) ?: emptyMap()
+    var page by remember { mutableStateOf("") }
+    LaunchedEffect(expanded) { if (!expanded) page = "" }
+    fun set(prop: String) = conn.shellAction("windows", "set", mapOf("wid" to info.wid, "prop" to prop, "value" to !st.flag(prop)))
+    androidx.compose.material3.DropdownMenu(expanded = expanded, onDismissRequest = onClose, modifier = Modifier.background(BreezeDark.menu)) {
+        @Composable
+        fun entry(label: String, checked: Boolean? = null, enabled: Boolean = true, tag: String = "", action: () -> Unit) {
+            androidx.compose.material3.DropdownMenuItem(
+                text = { Text((if (checked == true) "✓  " else if (checked == false) "    " else "") + label, color = if (enabled) BreezeDark.text else BreezeDark.dim, fontSize = 13.sp) },
+                enabled = enabled,
+                onClick = action,
+                modifier = if (tag.isNotEmpty()) Modifier.testTag(tag) else Modifier,
+            )
+        }
+        when (page) {
+            "desktops" -> {
+                entry("‹ Back") { page = "" }
+                entry("All Desktops", checked = st.flag("onAllDesktops")) { set("onAllDesktops"); onClose() }
+                val on = (st["desktops"] as? List<*>).orEmpty().map { (it as Number).toInt() }
+                desktops.names.forEachIndexed { i, name ->
+                    entry("${i + 1}  ${name.ifEmpty { "Desktop ${i + 1}" }}", checked = !st.flag("onAllDesktops") && i in on, tag = "to-desktop-$i") {
+                        conn.shellAction("windows", "toDesktop", mapOf("wid" to info.wid, "index" to i))
+                        onClose()
+                    }
+                }
+            }
+            "tile" -> {
+                entry("‹ Back") { page = "" }
+                for ((mode, label) in listOf(
+                    "Left" to "Left half", "Right" to "Right half", "Top" to "Top half", "Bottom" to "Bottom half",
+                    "TopLeft" to "Top left quarter", "TopRight" to "Top right quarter", "BottomLeft" to "Bottom left quarter", "BottomRight" to "Bottom right quarter",
+                )) entry(label, tag = "tile-$mode") {
+                    conn.shellAction("windows", "quickTile", mapOf("wid" to info.wid, "mode" to mode))
+                    onClose()
+                }
+            }
+            "more" -> {
+                entry("‹ Back") { page = "" }
+                entry("Keep Below Others", checked = st.flag("keepBelow")) { set("keepBelow"); onClose() }
+                if (st["fullScreenable"] != false) entry("Fullscreen", checked = st.flag("fullScreen")) { set("fullScreen"); onClose() }
+                entry("No Titlebar and Frame", checked = st.flag("noBorder")) { set("noBorder"); onClose() }
+            }
+            else -> {
+                if (desktops.names.size > 1) entry("Move to Desktop  ›", tag = "menu-desktops") { page = "desktops" }
+                if (st["resizeable"] != false) entry("Tile  ›", tag = "menu-tile") { page = "tile" }
+                if (st["maximizable"] != false) entry(if (st.num("maximized").toInt() == 3) "Restore" else "Maximize") {
+                    conn.send(Message.WindowCommand(info.wid, WindowAction.TOGGLE_MAXIMIZE)); onClose()
+                }
+                if (st["minimizable"] != false) entry("Minimize") { conn.send(Message.WindowCommand(info.wid, WindowAction.MINIMIZE)); onClose() }
+                entry("Keep Above Others", checked = st.flag("keepAbove"), tag = "menu-keep-above") { set("keepAbove"); onClose() }
+                entry("More Actions  ›") { page = "more" }
+                if (st["closeable"] != false) entry("Close") { conn.send(Message.WindowCommand(info.wid, WindowAction.CLOSE)); onClose() }
+            }
+        }
+    }
+}
+
+/**
+ * Which window gets this device's keys: the laptop's active window (when it changes), or the one
+ * last touched here. Views ask for Android's focus when they are it.
+ */
+object KeyboardFocus {
+    var wid by mutableStateOf<Int?>(null)
+}
+
+/** Takes Android's focus if this window ([wid]) gets the keys (once attached: a new view cannot before). */
+internal fun android.view.View.takeKeyboardFocus(wid: Int) {
+    if (KeyboardFocus.wid != wid || isFocused) return
+    post { if (KeyboardFocus.wid == wid && !isFocused) requestFocus() }
+}
+
+/** How a ⛶ window is laid out: its scale and where its client area's origin goes. */
+internal class FocusLayout(val scale: Float, val originX: Float, val originY: Float)
+
+/** A ⛶ window fills [areaW] × [areaH] (below a title bar of [top]), whole and centred. */
+internal fun focusLayout(areaW: Float, areaH: Float, top: Float, client: Rect): FocusLayout {
+    val cw = client.w.coerceAtLeast(1)
+    val ch = client.h.coerceAtLeast(1)
+    val fit = minOf(areaW / cw, areaH / ch)
+    return FocusLayout(fit, (areaW - cw * fit) / 2 - client.x * fit, top + (areaH - ch * fit) / 2 - client.y * fit)
+}

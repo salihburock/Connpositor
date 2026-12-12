@@ -73,6 +73,7 @@ interface WindowSink {
     fun onTermClosed(m: Message.TermClosed) {}
     fun onFilesListing(m: Message.FilesListing) {}
     fun onWebOpen(m: Message.WebOpen) {}
+    fun onDrawFrame(m: Message.DrawFrame) {}
 }
 
 /** TLS connection to a Connpositor host. */
@@ -122,6 +123,20 @@ class HostConnection(
     val wallpaper = MutableStateFlow<android.graphics.Bitmap?>(null)
     /** Installed applications of the host (loaded when the launcher opens). */
     val apps = MutableStateFlow<List<dev.connpositor.protocol.AppEntry>>(emptyList())
+    /** Ids of the favorites of the host's launcher (Kickoff), in their order. */
+    val favorites = MutableStateFlow<List<String>>(emptyList())
+    /** The shell parts drawn here (tray widgets, media, notifications…): topic → its JSON object. */
+    val shell = MutableStateFlow<Map<String, Map<String, Any?>>>(emptyMap())
+
+    /** An action on a shell part (see [shell]); [args] becomes its JSON object. */
+    fun shellAction(topic: String, action: String, args: Map<String, Any?> = emptyMap()) {
+        send(Message.ShellAction(topic, action, dev.connpositor.protocol.Json.write(args)))
+    }
+
+    /** The applications' tray icons on the host. */
+    val tray = MutableStateFlow<List<dev.connpositor.protocol.TrayItemInfo>>(emptyList())
+    /** The latest menu entries per (tray item, parent entry), as the host sent them. */
+    val trayMenus = MutableStateFlow<Map<Pair<String, Int>, List<dev.connpositor.protocol.TrayMenuEntry>>>(emptyMap())
     val rttMs = MutableStateFlow(0f)
     val assets = AssetCache(this)
 
@@ -147,13 +162,44 @@ class HostConnection(
         thread(name = "connpositor-net", isDaemon = true) { run() }
     }
 
+    /** Tests: handles [m] as if the host had sent it (no network needed). */
+    @androidx.annotation.VisibleForTesting
+    internal fun receive(m: Message) = dispatch(m)
+
+    /** Tests: the messages queued for the host since the last call (taken off the queue). */
+    @androidx.annotation.VisibleForTesting
+    internal fun takeSent(): List<Message> = buildList { while (true) add(outbox.poll() ?: break) }
+
     fun send(msg: Message) {
         if (closed) return
         val sticky = stickyModifiers.value
         // Native terminals get bytes, not keys: Ctrl/Alt become control characters / ESC prefixes.
         val m = if (sticky.isNotEmpty() && msg is Message.TermInput) withModifiers(msg, sticky) else msg
+        when (m) {
+            is Message.Key -> if (m.down) pressedKeys.add(m.code) else pressedKeys.remove(m.code)
+            is Message.GlobalKey -> if (m.down) pressedKeys.add(m.code) else pressedKeys.remove(m.code)
+            else -> {}
+        }
         outbox.add(m)
         if (sticky.isNotEmpty() && endsChord(m)) releaseStickyModifiers()
+    }
+
+    /** Keys this device pressed on the laptop and has not released yet (evdev codes). */
+    private val pressedKeys: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /**
+     * Releases [code] on the laptop if this device pressed it there: for a key release that no view
+     * took because the view that got the press went away in between (Meta+1 switched the laptop to
+     * another desktop, the window closed). Otherwise the key would stay held on the laptop, and its
+     * auto-repeat would fire the shortcut again and again.
+     */
+    fun releaseKey(code: Int) {
+        if (pressedKeys.remove(code)) outbox.add(Message.GlobalKey(code, false))
+    }
+
+    /** Releases every key this device holds on the laptop (the app lost the keyboard). */
+    fun releaseAllKeys() {
+        pressedKeys.toList().forEach { releaseKey(it) }
     }
 
     fun toggleStickyModifier(code: Int) {
@@ -207,7 +253,22 @@ class HostConnection(
         sinks[wid]?.remove(sink)
     }
 
+    /** Whether the laptop's sound plays here (and only here); asked for again on every reconnect. */
+    val audio = MutableStateFlow(false to false)
+    @Volatile private var audioPlayer: AudioPlayer? = null
+
+    fun playAudio(on: Boolean, onlyHere: Boolean) {
+        audio.value = on to onlyHere
+        send(Message.AudioStream(on, onlyHere))
+        if (!on) {
+            audioPlayer?.release()
+            audioPlayer = null
+        }
+    }
+
     fun close() {
+        audioPlayer?.release()
+        audioPlayer = null
         closed = true
         runCatching { socket?.close() }
         outbox.add(Message.Ping(0)) // wake the writer
@@ -268,6 +329,8 @@ class HostConnection(
                 Message.ClientHello(
                     PROTOCOL_VERSION, params.pair, deviceName, widthPx, heightPx, density, codecs, maxDecoders,
                     minW, minH, limits.maxWidth, limits.maxHeight, limits.maxPixels, limits.align,
+                    // Drawn windows need Canvas.drawGlyphs (Android 12); older devices get them as video.
+                    drawn = android.os.Build.VERSION.SDK_INT >= 31,
                 ),
             )
             thread(name = "connpositor-writer", isDaemon = true) {
@@ -334,6 +397,7 @@ class HostConnection(
                 socket?.soTimeout = 15_000
                 sessionUp = true
                 state.value = ConnState.Connected(m.hostName)
+                if (audio.value.first) send(Message.AudioStream(true, audio.value.second))
                 val l = limits
                 send(Message.ClientLog("decoder limits: ${codecs.joinToString { it.name }} min ${minW}x$minH, max ${l.maxWidth}x${l.maxHeight} / ${l.maxPixels / 1000} kpx, align ${l.align}"))
             }
@@ -387,12 +451,30 @@ class HostConnection(
             is Message.TermClosed -> sinks[m.wid]?.forEach { it.onTermClosed(m) }
             is Message.FilesListing -> sinks[m.wid]?.forEach { it.onFilesListing(m) }
             is Message.WebOpen -> sinks[m.wid]?.forEach { it.onWebOpen(m) }
+            is Message.DrawFrame -> sinks[m.wid]?.forEach { it.onDrawFrame(m) }
+            is Message.DrawFont -> assets.onDrawFont(m)
             is Message.Icon -> assets.onIcon(m)
             is Message.Thumbnail -> assets.onThumbnail(m)
             is Message.Font -> assets.onFont(m)
             is Message.Desktops -> desktops.value = m
             is Message.Panel -> panel.value = m
-            is Message.Apps -> apps.value = m.apps
+            is Message.Tray -> tray.value = m.items
+            is Message.AudioFormat -> {
+                audioPlayer?.release()
+                audioPlayer = if (audio.value.first) runCatching { AudioPlayer(m.sampleRate, m.channels) }.getOrNull() else null
+            }
+            is Message.AudioData -> audioPlayer?.write(m.data)
+            is Message.ShellUpdate -> runCatching { dev.connpositor.protocol.Json.parse(m.json) as? Map<*, *> }.getOrNull()?.let { obj ->
+                @Suppress("UNCHECKED_CAST")
+                shell.value = shell.value + (m.topic to (obj as Map<String, Any?>))
+                if (m.topic == "theme") main.post { BreezeDark.apply(obj) }
+            }
+            is Message.Unknown -> Log.d(TAG, "skipped a message of unknown type ${m.type} (a newer host)")
+            is Message.TrayMenu -> trayMenus.value = trayMenus.value + ((m.key to m.parent) to m.entries)
+            is Message.Apps -> {
+                apps.value = m.apps
+                favorites.value = m.favorites
+            }
             is Message.ClipboardHistory -> {
                 clipboard.value = m.items
                 if (m.copied) m.items.firstOrNull()?.let { clipboardCopied.tryEmit(it) }

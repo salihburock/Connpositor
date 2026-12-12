@@ -1,7 +1,15 @@
 package dev.connpositor.protocol
 
-/** 3: TLS with pinned certificates and pairing instead of a shared token. */
-const val PROTOCOL_VERSION = 3
+/**
+ * 3: TLS with pinned certificates and pairing. 4: drawn windows (Qt apps drawn by the client).
+ * 5: launcher categories and favorites. 6: pen, tray icons. 7: shell topics ([Message.ShellUpdate]),
+ * unknown messages skipped.
+ *
+ * Since 7, a peer skips message types it does not know, and the shell's widgets travel as JSON per
+ * topic: new message types, topics and JSON fields need no new version. Bump it only for changes an
+ * older peer would decode wrongly (fields added to an existing message's binary layout).
+ */
+const val PROTOCOL_VERSION = 7
 const val DEFAULT_PORT = 47700
 
 /** DNS-SD service type the host announces (TXT: `fp` = first 16 hex digits of its fingerprint, `v` = protocol). */
@@ -23,6 +31,12 @@ enum class WindowKind {
 
     /** Web UI (e.g. code-server) shown in a WebView. */
     WEB,
+
+    /**
+     * Drawn by the client from the application's own drawing calls (Qt applications running the
+     * Connpositor Qt plugin): [Message.DrawFrame]. Clients that cannot draw get video instead.
+     */
+    DRAWN,
 }
 
 enum class VideoCodec { H264, HEVC, AV1 }
@@ -130,4 +144,53 @@ data class AppEntry(
     val icon: String,
     /** Extra search words (keywords, categories). */
     val keywords: String,
+    /** Submenus of Plasma's launcher it is in ("Development", "Internet"...), see Applications.kt. */
+    val categories: List<String> = emptyList(),
 )
+
+/**
+ * An icon of the host's system tray (an application's StatusNotifierItem, e.g. Telegram or KDE
+ * Connect): the tablet's taskbar draws it and sends taps back ([Message.TrayActivate], menus).
+ */
+data class TrayItemInfo(
+    /** Bus name and object path of the item ("service/path"). */
+    val key: String,
+    val title: String,
+    /** Tooltip as plain text (title and description, one per line). */
+    val tooltip: String,
+    /** Icon theme name, or an absolute path on the host (fetched like other icons). */
+    val icon: String,
+    /** [PASSIVE] (Plasma keeps it in the expander), [ACTIVE] or [ATTENTION]. */
+    val status: Int,
+    /** A tap shows the menu instead of activating the application. */
+    val itemIsMenu: Boolean,
+    val hasMenu: Boolean,
+) {
+    companion object {
+        const val PASSIVE = 0
+        const val ACTIVE = 1
+        const val ATTENTION = 2
+    }
+}
+
+/** One entry of a tray item's menu (DBusMenu), listed flat with its parent's [id] (0 = top level). */
+data class TrayMenuEntry(
+    val id: Int,
+    val parent: Int,
+    /** The label without its mnemonic underscores. */
+    val label: String,
+    val icon: String,
+    /** [NORMAL], [SEPARATOR], [CHECK] or [RADIO]. */
+    val kind: Int,
+    val checked: Boolean,
+    val enabled: Boolean,
+    /** Opens a submenu (its entries may only be listed once it is asked for). */
+    val submenu: Boolean,
+) {
+    companion object {
+        const val NORMAL = 0
+        const val SEPARATOR = 1
+        const val CHECK = 2
+        const val RADIO = 3
+    }
+}

@@ -82,6 +82,10 @@ class MainActivity : ComponentActivity() {
         }
         touchMode = TouchMode.entries.getOrElse(prefs.getInt("touchMode", 0)) { TouchMode.POINTER }
         knownHosts = KnownHosts.load(this)
+        DecoderQuirks.init(applicationContext)
+        // The first decoder test counted a decoder that refuses low-latency settings as unusable and
+        // saved a limit of 1 (a Huawei tablet); such a result is dropped (the default applies).
+        if (!prefs.contains("probeVersion") && prefs.getInt("maxDecoders", 4) <= 1) prefs.edit().remove("maxDecoders").apply()
         // Creating the key takes a moment the first time; not on the UI thread.
         thread(name = "identity") { DeviceIdentity.get(this) }
 
@@ -113,16 +117,28 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     when (val s = state) {
-                        is ConnState.Connected -> Workspace(
-                            conn = conn,
-                            maxDecoders = maxDecoders(),
-                            touchMode = touchMode,
-                            onTouchModeChange = {
-                                touchMode = it
-                                prefs.edit().putInt("touchMode", it.ordinal).apply()
-                            },
-                            onDisconnect = { disconnect() },
-                        )
+                        is ConnState.Connected -> {
+                            // Alt+Tab, Meta and the like go to the computer while it is shown.
+                            DisposableEffect(Unit) {
+                                KeyboardCapture.set(this@MainActivity, true)
+                                KeyTrace.connect(conn)
+                                hintKeyCapture()
+                                onDispose {
+                                    KeyboardCapture.set(this@MainActivity, false)
+                                    KeyTrace.connect(null)
+                                }
+                            }
+                            Workspace(
+                                conn = conn,
+                                maxDecoders = maxDecoders(),
+                                touchMode = touchMode,
+                                onTouchModeChange = {
+                                    touchMode = it
+                                    prefs.edit().putInt("touchMode", it.ordinal).apply()
+                                },
+                                onDisconnect = { disconnect() },
+                            )
+                        }
                         is ConnState.Pairing -> PairingScreen(s) { conn.confirmPairing(it) }
                         is ConnState.Failed ->
                             if (reconnectAttempt > 0 && !s.fatal) Reconnecting(s.message)
@@ -177,7 +193,30 @@ class MainActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         val pad = controllerTarget()
         if (pad != null && PhysicalGamepad.key(pad, event)) return true
-        return super.dispatchKeyEvent(event)
+        val handled = super.dispatchKeyEvent(event)
+        KeyTrace.note("activity", event, "handled=$handled focus=${currentFocus?.javaClass?.simpleName}")
+        // A release the view that saw the press no longer gets (it went away in between) still
+        // reaches the laptop; a no-op when the view already sent it.
+        if (event.action == android.view.KeyEvent.ACTION_UP) KeyMap.evdev(event)?.let { connection?.releaseKey(it) }
+        return handled
+    }
+
+    private var hintedKeyCapture = false
+
+    /** Once per run, with a keyboard attached: how to let Alt+Tab and Meta through on older Android. */
+    private fun hintKeyCapture() {
+        if (hintedKeyCapture || !KeyboardCapture.fallbackMissing) return
+        if (resources.configuration.keyboard == android.content.res.Configuration.KEYBOARD_NOKEYS) return
+        hintedKeyCapture = true
+        android.widget.Toast.makeText(
+            this, "For Alt+Tab and the Meta key, turn on “Connpositor keyboard shortcuts” in Settings › Accessibility",
+            android.widget.Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) connection?.releaseAllKeys()
     }
 
     override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
@@ -205,6 +244,7 @@ class MainActivity : ComponentActivity() {
             supportedCodecs(), maxDecoders(),
         )
         conn.assets.cacheDir = cacheDir
+        conn.audio.value = prefs.getBoolean("audioHere", false) to prefs.getBoolean("audioOnlyHere", false)
         connection = conn
         conn.start()
     }
@@ -223,7 +263,7 @@ class MainActivity : ComponentActivity() {
             results.forEach { Log.i(HostConnection.TAG, "decoder probe: ${it.summary()}") }
             val usable = DecoderProbe.usableInstances(results)
             Log.i(HostConnection.TAG, "decoder probe: usable concurrent decoders = $usable")
-            prefs.edit().putInt("maxDecoders", usable).apply()
+            prefs.edit().putInt("maxDecoders", usable).putInt("probeVersion", 2).apply()
             runOnUiThread {
                 probeResults = results
                 probing = false

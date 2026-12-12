@@ -32,12 +32,19 @@ function layer(w) {
     return 0;
 }
 
+// Application windows: normal ones in the taskbar, and dialogs (Save As, "unsaved changes",
+// preferences), tool windows and splash screens, which usually skip the taskbar. Without its
+// dialogs an application looks frozen on the tablet: a modal dialog takes every click.
+function appWindow(w) {
+    return (w.normalWindow && !w.skipTaskbar) || w.dialog || w.utility || w.splash;
+}
+
 function interesting(w) {
     if (!w) return false;
     if (layer(w) !== 0) return true;
     // Windows without an app id and without a title are KWin/Plasma internals such as the
     // desktop-switch popup; they would otherwise flash up on the tablet (and start a stream).
-    return w.normalWindow && !w.skipTaskbar && !!(w.resourceClass || w.caption);
+    return appWindow(w) && !!(w.resourceClass || w.caption);
 }
 
 // Whether the window is on the current virtual desktop and activity, i.e. visible on the laptop's
@@ -68,7 +75,24 @@ function info(w) {
         layer: layer(w),
         // An auto-hiding panel that is slid away: it still renders, but input goes past it.
         hidden: !!w.hidden,
+        // What the tablet's window menu and title bar show (KWin's window operations).
+        state: {
+            keepAbove: !!w.keepAbove, keepBelow: !!w.keepBelow, fullScreen: !!w.fullScreen,
+            maximized: w.maximizeMode === undefined ? 0 : w.maximizeMode, noBorder: !!w.noBorder,
+            attention: !!w.demandsAttention, modal: !!w.modal,
+            transientFor: w.transientFor ? w.transientFor.internalId.toString() : "",
+            skipTaskbar: !!w.skipTaskbar, closeable: w.closeable !== false, minimizable: w.minimizable !== false,
+            maximizable: w.maximizable !== false, resizeable: w.resizeable !== false, fullScreenable: w.fullScreenable !== false,
+            onAllDesktops: !!w.onAllDesktops, desktops: desktopIndices(w),
+        },
     };
+}
+
+function desktopIndices(w) {
+    const ds = workspace.desktops || [];
+    const out = [];
+    for (let i = 0; i < ds.length; i++) if ((w.desktops || []).some(d => d && d.id === ds[i].id)) out.push(i);
+    return out;
 }
 
 function upsert(w) {
@@ -79,7 +103,7 @@ function track(w) {
     if (!w || tracked.has(w)) return;
     if (!interesting(w)) {
         // A real window may get its title only after it is mapped.
-        if (w.normalWindow && !w.skipTaskbar && !w.resourceClass && !w.caption && w.captionChanged && !untitled.has(w)) {
+        if (appWindow(w) && !w.resourceClass && !w.caption && w.captionChanged && !untitled.has(w)) {
             untitled.add(w);
             w.captionChanged.connect(() => track(w));
         }
@@ -89,7 +113,8 @@ function track(w) {
     tracked.add(w);
     const update = () => upsert(w);
     for (const sig of ["frameGeometryChanged", "captionChanged", "minimizedChanged", "opacityChanged",
-                       "fullScreenChanged", "maximizedChanged", "desktopsChanged", "activitiesChanged", "hiddenChanged"]) {
+                       "fullScreenChanged", "maximizedChanged", "desktopsChanged", "activitiesChanged", "hiddenChanged",
+                       "keepAboveChanged", "keepBelowChanged", "demandsAttentionChanged", "noBorderChanged", "quickTileModeChanged"]) {
         if (w[sig]) w[sig].connect(update);
     }
     upsert(w);
@@ -155,6 +180,25 @@ function execute(cmd) {
     case "minimize": w.minimized = true; break;
     case "unminimize": w.minimized = false; workspace.activeWindow = w; break;
     case "maximize": workspace.activeWindow = w; workspace.slotWindowMaximize(); break;
+    case "set":
+        // Only the window operations of KWin's menu, and only as booleans.
+        if (["keepAbove", "keepBelow", "fullScreen", "noBorder", "onAllDesktops"].indexOf(cmd.prop) >= 0) w[cmd.prop] = !!cmd.value;
+        upsert(w);
+        break;
+    case "todesktop": {
+        const ds = workspace.desktops || [];
+        if (cmd.index >= 0 && cmd.index < ds.length) w.desktops = [ds[cmd.index]];
+        upsert(w);
+        break;
+    }
+    case "quicktile": {
+        const modes = ["Left", "Right", "Top", "Bottom", "TopLeft", "TopRight", "BottomLeft", "BottomRight"];
+        if (modes.indexOf(cmd.mode) >= 0) {
+            workspace.activeWindow = w;
+            workspace["slotWindowQuickTile" + cmd.mode]();
+        }
+        break;
+    }
     case "geometry":
         w.frameGeometry = { x: cmd.x, y: cmd.y, width: cmd.w, height: cmd.h };
         break;

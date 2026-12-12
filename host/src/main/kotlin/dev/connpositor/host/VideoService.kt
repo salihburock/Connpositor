@@ -1,5 +1,10 @@
 package dev.connpositor.host
 
+import dev.connpositor.protocol.Json
+import dev.connpositor.protocol.obj
+import dev.connpositor.protocol.str
+import dev.connpositor.protocol.int
+import dev.connpositor.protocol.bool
 import dev.connpositor.protocol.Message
 import dev.connpositor.protocol.Rect
 import dev.connpositor.protocol.VideoCodec

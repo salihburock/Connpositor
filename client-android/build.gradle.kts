@@ -68,8 +68,12 @@ dependencies {
 tasks.withType<Test>().configureEach {
     // Integration tests talk to a running connpositor-host when CONNPOSITOR_IT=1.
     environment("CONNPOSITOR_IT", System.getenv("CONNPOSITOR_IT") ?: "")
+    environment("CONNPOSITOR_IT_CONFIG", System.getenv("CONNPOSITOR_IT_CONFIG") ?: "")
+    environment("CONNPOSITOR_IT_PORT", System.getenv("CONNPOSITOR_IT_PORT") ?: "")
     systemProperty("roborazzi.test.record", "true")
     systemProperty("robolectric.graphicsMode", "NATIVE")
+    // DrawnSceneTest: more captured frames to compare (pairs of <name>.bin and <name>.png).
+    System.getProperty("connpositor.drawnFrames")?.let { systemProperty("connpositor.drawnFrames", it) }
     maxHeapSize = "3g"
     testLogging { events("passed", "failed", "skipped"); showStandardStreams = true }
 }

@@ -98,6 +98,15 @@ class ScreenshotIT {
     }
 
     @Test
+    fun drawnWindow() {
+        val w = conn.windows.value.values.filter { it.kind == WindowKind.DRAWN && !it.overlay }.maxByOrNull { it.stack }
+        assumeTrue("no drawn (Qt plugin) window open", w != null)
+        show(w!!.wid)
+        settle(6000)
+        compose.onRoot().captureRoboImage("$out/drawn.png")
+    }
+
+    @Test
     fun clientOwnedTerminal() {
         val before = conn.windows.value.keys
         conn.send(Message.NewTerminal(100, 30))
