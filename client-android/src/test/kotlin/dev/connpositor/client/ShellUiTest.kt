@@ -126,6 +126,8 @@ class ShellUiTest {
     }
 
     private fun iconFile(name: String): File? {
+        // CONNPOSITOR_NO_ICONS=1: as on a machine without Breeze (CI), only the text fallbacks show.
+        if (System.getenv("CONNPOSITOR_NO_ICONS") != null) return null
         for (theme in listOf("breeze-dark", "breeze", "hicolor")) {
             val root = File("/usr/share/icons/$theme")
             if (!root.isDirectory) continue

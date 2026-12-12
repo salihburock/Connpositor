@@ -61,6 +61,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -239,7 +241,11 @@ fun HostIcon(conn: HostConnection, name: String, size: Dp, fallback: String = ""
     if (bmp != null) {
         Image(bmp.asImageBitmap(), contentDescription = name, modifier = Modifier.size(size))
     } else {
-        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        // Named like the icon, so it can be found (screen readers, tests) before the icon arrives.
+        Box(
+            Modifier.size(size).then(if (name.isNotEmpty()) Modifier.semantics { contentDescription = name } else Modifier),
+            contentAlignment = Alignment.Center,
+        ) {
             Text(fallback, color = BreezeDark.dim, fontSize = 12.sp, maxLines = 1)
         }
     }
