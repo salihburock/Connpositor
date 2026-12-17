@@ -170,8 +170,24 @@ class HostConnection(
     @androidx.annotation.VisibleForTesting
     internal fun takeSent(): List<Message> = buildList { while (true) add(outbox.poll() ?: break) }
 
+    /** Gets the host's USB messages (see UsbShares), on the connection's thread. */
+    @Volatile var usbListener: ((Message) -> Unit)? = null
+
+    /** Runs [block] on the main thread. */
+    fun post(block: () -> Unit) {
+        main.post(block)
+    }
+
     fun send(msg: Message) {
         if (closed) return
+        // Alt+Tab is handled here (TaskSwitcher); it may hold a key back or send two messages.
+        for (m in switcher.process(msg)) sendNow(m)
+    }
+
+    /** The app's own Alt+Tab (see [TaskSwitcher]); shown by [TaskSwitcherOverlay]. */
+    val switcher: TaskSwitcher by lazy { TaskSwitcher({ _windows.value.values }, { it in pressedKeys }) }
+
+    private fun sendNow(msg: Message) {
         val sticky = stickyModifiers.value
         // Native terminals get bytes, not keys: Ctrl/Alt become control characters / ESC prefixes.
         val m = if (sticky.isNotEmpty() && msg is Message.TermInput) withModifiers(msg, sticky) else msg
@@ -194,11 +210,15 @@ class HostConnection(
      * auto-repeat would fire the shortcut again and again.
      */
     fun releaseKey(code: Int) {
+        // Alt's release from a video window comes this way (no view takes a bare modifier's
+        // release): the switcher must see it, to switch, or the laptop to get a held-back Alt.
+        if (switcher.wants(code)) return send(Message.GlobalKey(code, false))
         if (pressedKeys.remove(code)) outbox.add(Message.GlobalKey(code, false))
     }
 
     /** Releases every key this device holds on the laptop (the app lost the keyboard). */
     fun releaseAllKeys() {
+        switcher.reset()
         pressedKeys.toList().forEach { releaseKey(it) }
     }
 
@@ -435,9 +455,15 @@ class HostConnection(
             }
             is Message.WindowUpsert -> {
                 val info = m.info
-                main.post { _windows.value = _windows.value + (info.wid to info) }
+                main.post {
+                    _windows.value = _windows.value + (info.wid to info)
+                    switcher.windowsChanged(_windows.value.values)
+                }
             }
-            is Message.WindowRemoved -> main.post { _windows.value = _windows.value - m.wid }
+            is Message.WindowRemoved -> main.post {
+                _windows.value = _windows.value - m.wid
+                switcher.windowsChanged(_windows.value.values)
+            }
             is Message.Error -> {
                 Log.w(TAG, "host error: ${m.message}")
                 if (state.value !is ConnState.Connected) fail(m.message, fatal = true)
@@ -457,6 +483,7 @@ class HostConnection(
             is Message.Thumbnail -> assets.onThumbnail(m)
             is Message.Font -> assets.onFont(m)
             is Message.Desktops -> desktops.value = m
+            is Message.UsbData, is Message.UsbStatus, is Message.UsbClosed -> usbListener?.invoke(m)
             is Message.Panel -> panel.value = m
             is Message.Tray -> tray.value = m.items
             is Message.AudioFormat -> {

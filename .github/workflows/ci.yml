@@ -48,6 +48,7 @@ jobs:
         run: |
           make -C native/input
           make -C native/wincast
+          make -C native/usbip
 
   # The Qt plugin uses Qt's private API: built against the newest Qt (Arch's), to catch Qt releases
   # that break it before users' automatic rebuilds do.

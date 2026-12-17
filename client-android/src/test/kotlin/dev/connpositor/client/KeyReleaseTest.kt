@@ -44,11 +44,12 @@ class KeyReleaseTest {
 
     @Test
     fun losingTheKeyboardReleasesEverythingHeld() {
-        conn.send(Message.GlobalKey(56, true))
-        conn.send(Message.Key(2, 15, true))
+        // Ctrl+T (Alt+Tab would stay on this device: the app's own switcher).
+        conn.send(Message.GlobalKey(29, true))
+        conn.send(Message.Key(2, 20, true))
         sent()
         conn.releaseAllKeys()
-        assertEquals(setOf(Message.GlobalKey(56, false), Message.GlobalKey(15, false)), sent().toSet())
+        assertEquals(setOf(Message.GlobalKey(29, false), Message.GlobalKey(20, false)), sent().toSet())
         conn.releaseAllKeys()
         assertEquals(emptyList<Message>(), sent())
     }

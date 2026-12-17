@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- System shortcuts (Alt+Tab, Meta) go to the computer while it is shown: KeyboardCapture.kt. -->
     <uses-permission android:name="android.permission.CAPTURE_KEYBOARD" />
+    <!-- USB devices plugged into this device, shared with the computer: UsbShare.kt. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -22,6 +24,20 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+        <!-- Android offers it when a USB device is plugged in; "always" remembers the permission. -->
+        <activity
+            android:name=".UsbAttachActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_devices" />
         </activity>
         <!-- Alt+Tab and Meta on Android before 16 QPR2, once turned on in the accessibility settings: KeyboardCapture.kt. -->
         <service

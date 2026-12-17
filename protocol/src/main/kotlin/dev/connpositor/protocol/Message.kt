@@ -395,6 +395,32 @@ sealed interface Message {
     }
 
     /**
+     * A USB device plugged into this device, shared with the laptop ([id] chosen here, unique per
+     * connection): the laptop attaches it as its own (USB/IP) and the two exchange [UsbData].
+     * [speed] is Linux's USB speed (1 low, 2 full, 3 high, 5 super).
+     */
+    data class UsbShare(val id: Int, val vendorId: Int, val productId: Int, val speed: Int, val name: String) : Message {
+        override val type get() = 103
+    }
+
+    /** Bytes of the USB/IP stream of shared device [id], in either direction. */
+    class UsbData(val id: Int, val data: ByteArray) : Message {
+        override val type get() = 104
+        override fun equals(other: Any?) = other is UsbData && id == other.id && data.contentEquals(other.data)
+        override fun hashCode() = id * 31 + data.contentHashCode()
+    }
+
+    /** The sharing of [id] ended (unplugged, stopped, or the laptop could not attach it: [reason]). Either direction. */
+    data class UsbClosed(val id: Int, val reason: String = "") : Message {
+        override val type get() = 105
+    }
+
+    /** What the laptop made of shared device [id], e.g. "/dev/ttyUSB0" (host to device). */
+    data class UsbStatus(val id: Int, val text: String) : Message {
+        override val type get() = 106
+    }
+
+    /**
      * One sample of a pen (stylus) over [wid], for a drawing tablet on the host: position as fractions
      * of the window's client area, tip [pressure] 0..1, tilt in degrees (-64..63, positive towards
      * the right / the bottom), [flags] the PEN_* bits. A sample without [IN] means the pen left.

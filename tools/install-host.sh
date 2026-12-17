@@ -1,12 +1,14 @@
 #!/bin/sh
 # Build and install the Connpositor host into ~/.local (no root needed).
-#   bin/connpositor-host, bin/connpositor-wincast, bin/connpositor-input, bin/connpositor-shell
+#   bin/connpositor-host, bin/connpositor-wincast, bin/connpositor-input, bin/connpositor-usbip,
+#   bin/connpositor-shell
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
 
 make -C "$root/native/wincast" install PREFIX="$prefix"
 make -C "$root/native/input" install PREFIX="$prefix"
+make -C "$root/native/usbip" install PREFIX="$prefix"
 
 "$root/gradlew" -p "$root" --quiet :host:installDist
 rm -rf "$prefix/share/connpositor/host"

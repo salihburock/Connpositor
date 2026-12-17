@@ -65,6 +65,19 @@ systemctl --user enable --now connpositor-host    # now and at every login
 journalctl --user -u connpositor-host -f    # shows the address and pairing requests
 ```
 
+**4. Optional: USB devices plugged into the phone or tablet.** USB-serial adapters, boards and other
+USB devices plugged into the device (with an OTG adapter or a hub) can be attached to the computer as
+its own: a Pico shows up as `/dev/ttyACM0`, a USB-serial adapter as `/dev/ttyUSB0`, so flashing tools
+and serial monitors work unchanged. This uses Linux's USB/IP (`vhci-hcd`); run once:
+
+```sh
+sudo scripts/usbip-setup.sh    # loads vhci-hcd at boot, lets your user attach devices, keeps ModemManager away
+```
+
+Then, on the device, open ☰ → **USB devices…** and switch a device on (or tick "share devices like this
+automatically"). While shared, the device is the computer's and the phone cannot use it. A board that
+restarts into its bootloader comes back as a new USB device and must be shared too.
+
 While it runs, Connpositor has an icon in the **system tray** (filled while a device is connected). Its
 menu shows the address to connect to and the connected device, and can:
 - disconnect a device, or unpair one for good;

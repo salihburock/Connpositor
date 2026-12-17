@@ -79,7 +79,9 @@ class ClientConnection(
     val localInterface: String? by lazy { runCatching { java.net.NetworkInterface.getByInetAddress(raw.localAddress)?.name }.getOrNull() }
     private val log = Log("client $address")
     private lateinit var writer: FrameWriter
-    private val queue = LinkedBlockingQueue<Message>()
+    /** What waits to be sent, with when it was queued (video frames that wait mean a slow link). */
+    private class Out(val msg: Message, val at: Long)
+    private val queue = LinkedBlockingQueue<Out>()
     private val queuedVideoBytes = AtomicLong()
     private val awaitingKeyframe = ConcurrentHashMap.newKeySet<Int>()
     private val queuedDrawBytes = AtomicLong()
@@ -114,6 +116,7 @@ class ClientConnection(
             if (queuedVideoBytes.get() > MAX_QUEUED_VIDEO && !msg.keyframe) {
                 // The link cannot keep up: drop until the next keyframe instead of building latency.
                 awaitingKeyframe += msg.wid
+                hub.video.frameDelay(LinkRate.DROPPED)
                 val now = System.currentTimeMillis()
                 if (now - (lastKeyRequest[msg.wid] ?: 0) > 1000) {
                     lastKeyRequest[msg.wid] = now
@@ -140,12 +143,15 @@ class ClientConnection(
             }
             queuedDrawBytes.addAndGet(msg.data.size.toLong())
         }
-        queue.add(msg)
+        queue.add(Out(msg, System.nanoTime()))
     }
 
     fun run() {
         try {
             raw.tcpNoDelay = true
+            // A small kernel buffer: when the link slows down, frames wait in our queue, where they
+            // are seen (and dropped, and the bitrate lowered), not unseen in the kernel's.
+            raw.sendBufferSize = SEND_BUFFER
             raw.soTimeout = 10_000
             val first = raw.getInputStream().read()
             if (first < 0) return
@@ -252,8 +258,12 @@ class ClientConnection(
     private fun writeLoop() {
         try {
             while (open) {
-                val msg = queue.poll(1, TimeUnit.SECONDS) ?: continue
-                if (msg is Message.VideoFrame) queuedVideoBytes.addAndGet(-msg.data.size.toLong())
+                val out = queue.poll(1, TimeUnit.SECONDS) ?: continue
+                val msg = out.msg
+                if (msg is Message.VideoFrame) {
+                    queuedVideoBytes.addAndGet(-msg.data.size.toLong())
+                    hub.video.frameDelay((System.nanoTime() - out.at) / 1_000_000)
+                }
                 if (msg is Message.DrawFrame) queuedDrawBytes.addAndGet(-msg.data.size.toLong())
                 writer.write(msg, flush = queue.isEmpty())
             }
@@ -276,6 +286,10 @@ class ClientConnection(
             is Message.Touch -> hub.input.touch(msg)
             is Message.Pen -> hub.input.pen(msg)
             is Message.ScreenPointer -> hub.input.screenPointer(msg)
+            // Attaching a USB device is input like any other: not in view-only mode.
+            is Message.UsbShare -> if (hub.config.viewOnly) send(Message.UsbClosed(msg.id, "the computer is view-only")) else hub.usb.share(this, msg) { send(it) }
+            is Message.UsbData -> hub.usb.data(this, msg)
+            is Message.UsbClosed -> hub.usb.closed(this, msg.id)
             is Message.TrayActivate -> hub.files.workers.execute { hub.systemTray.activate(msg.key, msg.action) }
             is Message.TrayMenuRequest -> hub.files.workers.execute {
                 send(Message.TrayMenu(msg.key, msg.parent, hub.systemTray.menu(msg.key, msg.parent)))
@@ -328,6 +342,7 @@ class ClientConnection(
     companion object {
         /** Roughly 300 ms of a 30 Mbps stream. */
         const val MAX_QUEUED_VIDEO = 1_200_000L
+        const val SEND_BUFFER = 256 * 1024
 
         /** Drawn frames are small, except for new images; beyond this the link is behind. */
         const val MAX_QUEUED_DRAW = 6_000_000L

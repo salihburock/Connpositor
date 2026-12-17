@@ -17,6 +17,7 @@ import java.nio.file.Path
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @DBusInterfaceName("dev.connpositor.Bridge")
 interface BridgeIface : DBusInterface {
@@ -96,15 +97,37 @@ interface KWinListener {
 /**
  * Talks to KWin: loads `kwin-bridge.js`, receives its events over D-Bus and
  * hands window commands to it through the long-polled `nextCommand` method.
+ *
+ * The script's polling loop ends for good when one call fails (KWin calls no callback on errors,
+ * e.g. for a call that timed out while the laptop slept), and every window command and desktop
+ * switch would then do nothing; a watchdog loads the script again when no call comes.
  */
-class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseable {
+class KWinBridge(
+    private val listener: KWinListener,
+    private val connect: () -> DBusConnection = {
+        DBusConnectionBuilder.forSessionBus()
+            .withShared(false)
+            .receivingThreadConfig().withMethodCallThreadCount(4).connectionConfig()
+            .build()
+    },
+    /** How long the script may go without asking for commands (it asks again within milliseconds). */
+    private val stallMs: Long = 20_000,
+) : BridgeIface, AutoCloseable {
     private val log = Log("kwin")
     private val commands = LinkedBlockingQueue<Map<String, Any?>>()
     private val events = Executors.newSingleThreadExecutor { Thread(it, "kwin-events").apply { isDaemon = true } }
-    private val lastSeq = HashMap<String, Int>()
+    /** Per window, the (load, seq) of the newest event applied, as load shl 32 or seq. */
+    private val lastSeq = HashMap<String, Long>()
     private lateinit var conn: DBusConnection
     private var scriptFile: Path? = null
     @Volatile private var closing = false
+
+    private val watchdog = Executors.newSingleThreadScheduledExecutor { Thread(it, "kwin-watchdog").apply { isDaemon = true } }
+    /** nextCommand calls in progress, and when one last started or ended (System.nanoTime). */
+    private val polling = AtomicInteger()
+    @Volatile private var lastPoll = System.nanoTime()
+    private var loads = 0
+    private var lastLoad = 0L
 
     override fun getObjectPath() = PATH
 
@@ -116,10 +139,7 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
         conn.addSigHandler(type) { handler(it) }
 
     fun start() {
-        conn = DBusConnectionBuilder.forSessionBus()
-            .withShared(false)
-            .receivingThreadConfig().withMethodCallThreadCount(4).connectionConfig()
-            .build()
+        conn = connect()
         try {
             conn.requestBusName(BUS)
         } catch (e: org.freedesktop.dbus.exceptions.DBusException) {
@@ -128,16 +148,41 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
             throw StartupException("another connpositor-host is already running (D-Bus name $BUS is taken)")
         }
         conn.exportObject(PATH, this)
+        loadScript()
+        watchdog.scheduleWithFixedDelay({ runCatching { checkScript() } }, 1, 1, TimeUnit.SECONDS)
+    }
 
-        val script = Files.createTempFile("connpositor-kwin-bridge", ".js")
-        javaClass.getResourceAsStream("/dev/connpositor/host/kwin-bridge.js")!!.use { Files.copy(it, script, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
-        scriptFile = script
+    @Synchronized
+    private fun loadScript() {
+        val n = ++loads
+        // Tried at most every 10 s, and the new script gets its time to start asking.
+        lastLoad = System.nanoTime()
+        lastPoll = lastLoad
+        val text = javaClass.getResourceAsStream("/dev/connpositor/host/kwin-bridge.js")!!.use { it.readBytes().toString(Charsets.UTF_8) }
+        check("const LOAD = 0;" in text)
+        val script = scriptFile ?: Files.createTempFile("connpositor-kwin-bridge", ".js").also { scriptFile = it }
+        Files.writeString(script, text.replace("const LOAD = 0;", "const LOAD = $n;"))
 
         val scripting = conn.getRemoteObject("org.kde.KWin", "/Scripting", KWinScripting::class.java)
         if (scripting.isScriptLoaded(PLUGIN)) scripting.unloadScript(PLUGIN)
         val id = scripting.loadScript(script.toString(), PLUGIN)
         conn.getRemoteObject("org.kde.KWin", "/Scripting/Script$id", KWinScript::class.java).run()
         log.info("bridge script loaded (id $id)")
+    }
+
+    /** Loads the script again when its polling loop ended (soon when a command is waiting for it). */
+    private fun checkScript() {
+        if (closing || polling.get() > 0) return
+        val now = System.nanoTime()
+        val idleMs = (now - lastPoll) / 1_000_000
+        val limit = if (commands.isEmpty()) stallMs else minOf(stallMs, 3_000)
+        if (idleMs < limit || (now - lastLoad) / 1_000_000 < minOf(stallMs, 10_000)) return
+        log.warn("the KWin script stopped asking for commands ${idleMs / 1000} s ago (a call failed, e.g. while the laptop slept): loading it again")
+        try {
+            loadScript()
+        } catch (e: Exception) {
+            log.warn("could not load the KWin script again: ${e.message}")
+        }
     }
 
     // ------------------------------------------------------------ commands to KWin
@@ -186,12 +231,19 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
     // ------------------------------------------------------------ D-Bus methods called by the script
 
     override fun nextCommand(): String {
-        if (closing) return ""
-        val first = (try { commands.poll(15, TimeUnit.SECONDS) } catch (_: InterruptedException) { null }) ?: return ""
-        if (closing) return ""
-        val batch = mutableListOf(first)
-        commands.drainTo(batch)
-        return Json.write(batch)
+        polling.incrementAndGet()
+        lastPoll = System.nanoTime()
+        try {
+            if (closing) return ""
+            val first = (try { commands.poll(15, TimeUnit.SECONDS) } catch (_: InterruptedException) { null }) ?: return ""
+            if (closing) return ""
+            val batch = mutableListOf(first)
+            commands.drainTo(batch)
+            return Json.write(batch)
+        } finally {
+            lastPoll = System.nanoTime()
+            polling.decrementAndGet()
+        }
     }
 
     override fun event(json: String) {
@@ -205,7 +257,7 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
     }
 
     private fun handle(e: Map<String, Any?>) {
-        val seq = e.int("seq")
+        val seq = (e.int("load").toLong() shl 32) or e.int("seq").toLong()
         when (e.str("type")) {
             "screen" -> listener.onScreen(e.int("w"), e.int("h"))
             "upsert" -> {
@@ -247,6 +299,7 @@ class KWinBridge(private val listener: KWinListener) : BridgeIface, AutoCloseabl
     override fun close() {
         // Release a pending long-poll so its reply goes out before the connection closes.
         closing = true
+        watchdog.shutdownNow()
         commands.add(mapOf("op" to "noop"))
         Thread.sleep(100)
         try {

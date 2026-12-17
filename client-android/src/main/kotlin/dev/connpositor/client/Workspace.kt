@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -148,6 +150,10 @@ fun Workspace(
     val updateSidebars: (SidebarConfig) -> Unit = { sidebars = it; it.save(context) }
     var editorOpen by remember { mutableStateOf(false) }
     var clipboardOpen by remember { mutableStateOf(false) }
+    var usbOpen by remember { mutableStateOf(false) }
+    // USB devices plugged into this device, shared with the laptop while connected.
+    val usbShares = remember(conn) { runCatching { UsbShares(context, conn) }.getOrNull() }
+    DisposableEffect(usbShares) { onDispose { usbShares?.close() } }
     val currentSwitchDesktop by rememberUpdatedState(switchDesktop)
     val currentTouchModeChange by rememberUpdatedState(onTouchModeChange)
     val sidebarActions = remember(conn) {
@@ -170,10 +176,19 @@ fun Workspace(
     // beside the desktop shows the rest (see KeyboardPan). The keyboard simply covers the taskbar.
     val imeBottom = KeyboardInsets.forTests ?: WindowInsets.ime.getBottom(LocalDensity.current)
     val keyboardUp = imeBottom > 0
-    LaunchedEffect(keyboardUp) { if (!keyboardUp) KeyboardPan.manual = null }
+    val rootView = androidx.compose.ui.platform.LocalView.current
+    LaunchedEffect(keyboardUp) {
+        if (!keyboardUp) {
+            KeyboardPan.manual = null
+            // A keyboard the ⌨ button brought is gone: with a hardware keyboard, no more text fields.
+            if (SoftKeyboard.requested) SoftKeyboard.reset(rootView.findFocus())
+        }
+    }
     var areaBottom by remember { mutableFloatStateOf(0f) }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-    val rootH = constraints.maxHeight
+    // If Android keeps its navigation bar on screen anyway, the taskbar sits above it, not under it.
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.navigationBars)) {
+    // The window's height (the keyboard's inset counts from its bottom), whatever the padding above.
+    val rootH = rootView.height.takeIf { it > 0 } ?: constraints.maxHeight
     Column(Modifier.fillMaxSize().background(Color.Black)) {
       BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
         // Portrait: the desktop goes to the bottom (next to the keyboard and taskbar) and the space
@@ -312,6 +327,7 @@ fun Workspace(
             onDisconnect = onDisconnect, onOpenSidebars = { editorOpen = true }, onOpenApps = { launcherOpen = true },
             penTablet = penTablet,
             onPenTabletChange = { on -> penTablet = on; penPrefs.edit().putBoolean("penTablet", on).apply() },
+            onOpenUsb = { usbOpen = true },
         )
         if (taskbar == TaskbarMode.PLASMA) {
             PlasmaDock(conn, dockedPanel, { currentTouchMode }, showStats, menu)
@@ -330,8 +346,10 @@ fun Workspace(
     if (launcherOpen) Launcher(conn, onClose = { launcherOpen = false })
     NotificationPopups(conn)
     TrayWidgetPopup(conn)
+    TaskSwitcherOverlay(conn)
     if (editorOpen) SidebarEditor(conn, sidebars, updateSidebars, onClose = { editorOpen = false })
     if (clipboardOpen) ClipboardDialog(conn, onClose = { clipboardOpen = false })
+    if (usbOpen && usbShares != null) UsbDialog(usbShares, onClose = { usbOpen = false })
     }
 }
 

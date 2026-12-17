@@ -19,7 +19,6 @@ import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
 import com.termux.terminal.KeyHandler
 import com.termux.terminal.TerminalColors
 import com.termux.terminal.TerminalEmulator
@@ -53,6 +52,9 @@ class RemoteTerminalView(
     private var cols = 80
     private var rows = 24
     private var textSize = 0
+    /** The view size the text was last fitted to (see [onDraw]). */
+    private var fittedW = 0
+    private var fittedH = 0
     private var topRow = 0
     private var closed = false
     private val backlog = ArrayList<ByteArray>()
@@ -191,6 +193,8 @@ class RemoteTerminalView(
             }
         }
         val r = renderer ?: return
+        fittedW = width
+        fittedH = height
         val emu = emulator
         if (emu == null) {
             emulator = TerminalEmulator(output, cols, rows, r.fontWidth.roundToInt(), r.fontLineSpacing, 10_000, sessionClient)
@@ -225,6 +229,12 @@ class RemoteTerminalView(
     // ------------------------------------------------------------ drawing
 
     override fun onDraw(canvas: Canvas) {
+        // Fitted to another size (a size change that came without onSizeChanged, seen after turning
+        // the phone): fit again before drawing, so the text never stays at a stale size.
+        if (style != null && (width != fittedW || height != fittedH)) {
+            if (clientOwned) textSize = 0
+            layoutGrid()
+        }
         val st = style
         val emu = emulator
         val r = renderer
@@ -243,7 +253,7 @@ class RemoteTerminalView(
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             requestFocus()
-            context.getSystemService(InputMethodManager::class.java).showSoftInput(this@RemoteTerminalView, 0)
+            SoftKeyboard.showIfNeeded(this@RemoteTerminalView)
             return true
         }
 
@@ -295,7 +305,7 @@ class RemoteTerminalView(
         if (s.isNotEmpty()) conn.send(Message.TermInput(wid, s.toByteArray(Charsets.UTF_8)))
     }
 
-    override fun onCheckIsTextEditor() = true
+    override fun onCheckIsTextEditor() = SoftKeyboard.editor(context)
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         // No suggestions/autocorrect: IMEs otherwise rewrite what was already sent to the shell.
@@ -329,9 +339,10 @@ class RemoteTerminalView(
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
         if (KeyRepeats.drop(event)) return true
         KeyTrace.note("preime", event)
-        // Keys that are not text skip the input method (see skipsInputMethod); a key this view
-        // leaves alone (a press that is no terminal input) still goes the usual way.
-        if (event.skipsInputMethod() && emulator != null) {
+        // Keys that are not text skip the input method (see skipsInputMethod), and so does every
+        // key of a hardware keyboard (SoftKeyboard.bypassesInputMethod); a key this view leaves
+        // alone (a press that is no terminal input) still goes the usual way.
+        if ((event.skipsInputMethod() || SoftKeyboard.bypassesInputMethod(context, event)) && emulator != null) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> if (onKeyDown(event.keyCode, event)) return true
                 KeyEvent.ACTION_UP -> {

@@ -17,8 +17,8 @@
 //                                  triggers 0..255
 //   pad off                        remove the game controller
 //   pen <x> <y> <pressure> <tiltx> <tilty> <flags>
-//                                  drawing-tablet pen over the screen (a display tablet, created on
-//                                  first use): pressure 0..4095, tilt -64..63 degrees, flags PEN_*
+//                                  drawing-tablet pen over the screen (a display tablet, created with
+//                                  the other devices): pressure 0..4095, tilt -64..63 degrees, flags PEN_*
 //                                  bits; without PEN_IN the pen leaves (out of proximity)
 //   reset                          release all keys, buttons and touches; remove the game controller
 //
@@ -389,6 +389,10 @@ static void handle(char *line)
         fd_ptr = create("Connpositor pointer", 0x7001, configure_pointer);
         fd_kbd = create("Connpositor keyboard", 0x7002, configure_keyboard);
         fd_touch = create("Connpositor touchscreen", 0x7003, configure_touch);
+        // The pen from the start too: an application only learns of tablets that exist while it
+        // runs from the compositor when they appear, and some (Krita on Wayland) then keep getting
+        // the pen as a mouse, without pressure, if it appears after they started.
+        fd_pen = create("Connpositor pen", 0x7004, configure_pen);
         printf("ok %d %d\n", width, height);
         fflush(stdout);
         return;

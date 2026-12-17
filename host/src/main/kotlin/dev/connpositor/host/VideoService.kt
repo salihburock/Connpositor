@@ -17,6 +17,20 @@ import kotlin.concurrent.thread
 class VideoService(private val hub: Hub) {
     private val log = Log("video")
     private val sessions = HashMap<Int, VideoSession>()
+    /** The streams' share of their full bitrate, following the link to the devices. */
+    private val link = LinkRate()
+
+    /**
+     * A video frame waited [delayMs] in a device's send queue ([LinkRate.DROPPED]: dropped there):
+     * the streams' bitrates follow (see [LinkRate]).
+     */
+    fun frameDelay(delayMs: Long) {
+        if (!link.frameDelay(delayMs)) return
+        val f = link.factor
+        log.info(if (delayMs >= LinkRate.CONGESTED_MS) "the link to the device is slow: video at ${(f * 100).toInt()} % of its bitrate"
+        else "the link has recovered: video at ${(f * 100).toInt()} % of its bitrate")
+        synchronized(this) { sessions.values.toList() }.forEach { it.applyRate(f) }
+    }
 
     fun subscribe(hw: HostWindow, c: ClientConnection) {
         val session = synchronized(this) {
@@ -96,10 +110,12 @@ class VideoService(private val hub: Hub) {
             val cfg = hub.config
             val l = limits
             val (sentW, sentH) = fitted(hw.client.w, hw.client.h)
+            nominal = bitrateFor(sentW, sentH)
+            rate = scaled(link.factor)
             val cmd = listOfNotNull(
                 cfg.wincast, "--window", hw.key,
                 "--codec", requested.name.lowercase(),
-                "--bitrate", bitrateFor(sentW, sentH).toString(),
+                "--bitrate", rate.toString(),
                 "--fps", cfg.fps.toString(),
                 "--crop", m.joinToString(","),
                 if (allowFallback) null else "--no-fallback",
@@ -139,6 +155,20 @@ class VideoService(private val hub: Hub) {
                 VideoCodec.AV1 -> 6000
             }
             return (megapixels * perMp).toInt().coerceIn(1500, hub.config.maxBitrateKbps)
+        }
+
+        /** The stream's full bitrate (kbps), and what it uses now. */
+        private var nominal = 0
+        @Volatile private var rate = 0
+
+        private fun scaled(factor: Double) = (nominal * factor).toInt().coerceAtLeast(MIN_KBPS).coerceAtMost(nominal.coerceAtLeast(MIN_KBPS))
+
+        /** The link changed: [factor] of the full bitrate (the encoder restarts, with a full frame). */
+        fun applyRate(factor: Double) {
+            val r = scaled(factor)
+            if (r == rate) return
+            rate = r
+            command("bitrate $r")
         }
 
         fun add(c: ClientConnection) {
@@ -266,5 +296,10 @@ class VideoService(private val hub: Hub) {
             }
             log.info("stop wid=${hw.wid}")
         }
+    }
+
+    private companion object {
+        /** No stream goes below this, however slow the link. */
+        const val MIN_KBPS = 1500
     }
 }

@@ -17,6 +17,8 @@ data class Config(
     val port: Int = DEFAULT_PORT,
     val wincast: String = home(".local/bin/connpositor-wincast"),
     val inputHelper: String = home(".local/bin/connpositor-input"),
+    /** Attaches USB devices shared by a phone or tablet (USB/IP), see UsbService. */
+    val usbHelper: String = home(".local/bin/connpositor-usbip"),
     /** tmux socket name (`tmux -L`) used for mirrored and tablet-only terminals. */
     val tmuxSocket: String = "connpositor",
     /** If set, VS Code windows open this URL (code-server / `code serve-web`) instead of video. */
@@ -65,6 +67,7 @@ data class Config(
                 port = props.getProperty("port")?.toIntOrNull() ?: d.port,
                 wincast = props.getProperty("wincast", d.wincast),
                 inputHelper = props.getProperty("input", d.inputHelper),
+                usbHelper = props.getProperty("usbip", d.usbHelper),
                 tmuxSocket = props.getProperty("tmux-socket", d.tmuxSocket),
                 codeServerUrl = props.getProperty("code-server-url", d.codeServerUrl),
                 viewOnly = props.getProperty("view-only")?.toBoolean() ?: d.viewOnly,

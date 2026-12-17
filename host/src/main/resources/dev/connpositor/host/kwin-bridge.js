@@ -7,9 +7,13 @@
 const BUS = "dev.connpositor.Host";
 const PATH = "/Bridge";
 const IFACE = "dev.connpositor.Bridge";
+// Which time the host loaded this script (it fills it in): a reloaded script starts its seq at 1
+// again, and the host must not take its events for old ones.
+const LOAD = 0;
 
 let seq = 0;
-const tracked = new Set();
+// Tracked windows and their ids (kept, because a window KWin already destroyed has none).
+const tracked = new Map();
 // Windows waiting for a title before they count (see interesting()).
 const untitled = new Set();
 
@@ -20,6 +24,7 @@ function rect(g) {
 function send(type, payload) {
     payload.type = type;
     payload.seq = ++seq;
+    payload.load = LOAD;
     callDBus(BUS, PATH, IFACE, "event", JSON.stringify(payload));
 }
 
@@ -80,7 +85,7 @@ function info(w) {
             keepAbove: !!w.keepAbove, keepBelow: !!w.keepBelow, fullScreen: !!w.fullScreen,
             maximized: w.maximizeMode === undefined ? 0 : w.maximizeMode, noBorder: !!w.noBorder,
             attention: !!w.demandsAttention, modal: !!w.modal,
-            transientFor: w.transientFor ? w.transientFor.internalId.toString() : "",
+            transientFor: w.transientFor && w.transientFor.internalId ? w.transientFor.internalId.toString() : "",
             skipTaskbar: !!w.skipTaskbar, closeable: w.closeable !== false, minimizable: w.minimizable !== false,
             maximizable: w.maximizable !== false, resizeable: w.resizeable !== false, fullScreenable: w.fullScreenable !== false,
             onAllDesktops: !!w.onAllDesktops, desktops: desktopIndices(w),
@@ -96,7 +101,25 @@ function desktopIndices(w) {
 }
 
 function upsert(w) {
-    if (tracked.has(w)) send("upsert", info(w));
+    if (!tracked.has(w)) return;
+    // A window KWin destroyed without windowRemoved: drop it. One bad window must not stop the
+    // others' updates (a desktop switch updates every window in one loop).
+    if (!w || w.internalId === undefined || w.internalId === null) { forget(w); return; }
+    try {
+        send("upsert", info(w));
+    } catch (e) {
+        print("connpositor: upsert failed " + e);
+    }
+}
+
+function forget(w) {
+    const id = tracked.get(w);
+    if (!tracked.delete(w)) return;
+    send("removed", { id: id });
+}
+
+function upsertAll() {
+    for (const w of Array.from(tracked.keys())) upsert(w);
 }
 
 function track(w) {
@@ -110,7 +133,7 @@ function track(w) {
         return;
     }
     untitled.delete(w);
-    tracked.add(w);
+    tracked.set(w, w.internalId.toString());
     const update = () => upsert(w);
     for (const sig of ["frameGeometryChanged", "captionChanged", "minimizedChanged", "opacityChanged",
                        "fullScreenChanged", "maximizedChanged", "desktopsChanged", "activitiesChanged", "hiddenChanged",
@@ -138,29 +161,28 @@ function refresh() {
     screen();
     desktops();
     for (const w of workspace.stackingOrder) track(w);
-    for (const w of tracked) upsert(w);
+    upsertAll();
 }
 
 workspace.windowAdded.connect(track);
 workspace.windowRemoved.connect(w => {
     untitled.delete(w);
-    if (!tracked.delete(w)) return;
-    send("removed", { id: w.internalId.toString() });
+    forget(w);
 });
-workspace.windowActivated.connect(() => { for (const w of tracked) upsert(w); });
-if (workspace.currentDesktopChanged) workspace.currentDesktopChanged.connect(() => { desktops(); for (const w of tracked) upsert(w); });
+workspace.windowActivated.connect(upsertAll);
+if (workspace.currentDesktopChanged) workspace.currentDesktopChanged.connect(() => { desktops(); upsertAll(); });
 if (workspace.desktopsChanged) workspace.desktopsChanged.connect(desktops);
-if (workspace.currentActivityChanged) workspace.currentActivityChanged.connect(() => { for (const w of tracked) upsert(w); });
+if (workspace.currentActivityChanged) workspace.currentActivityChanged.connect(upsertAll);
 if (workspace.stackingOrderChanged) {
     workspace.stackingOrderChanged.connect(() => {
-        const ids = workspace.stackingOrder.filter(w => tracked.has(w)).map(w => w.internalId.toString());
+        const ids = workspace.stackingOrder.filter(w => tracked.has(w)).map(w => tracked.get(w));
         send("stack", { ids: ids });
     });
 }
 if (workspace.virtualScreenSizeChanged) workspace.virtualScreenSizeChanged.connect(screen);
 
 function find(id) {
-    for (const w of tracked) if (w.internalId.toString() === id) return w;
+    for (const [w, wid] of tracked) if (wid === id) return w;
     return null;
 }
 
@@ -205,6 +227,8 @@ function execute(cmd) {
     }
 }
 
+// KWin never calls back when the call fails (a timeout across the laptop's sleep, say), which ends
+// this loop; the host then notices that no call comes and loads the script again.
 function poll() {
     callDBus(BUS, PATH, IFACE, "nextCommand", reply => {
         if (reply) {

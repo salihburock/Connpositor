@@ -76,9 +76,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        hideSystemBars()
+        // Android brings the navigation bar back now and then (another app was in front, a dialog,
+        // a keyboard attached on some tablets) and leaves it: hidden again whenever it shows up to
+        // stay. Bars swiped in by hand are transient (they do not count as visible) and go by themselves.
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { v, insets ->
+            if (insets.isVisible(WindowInsetsCompat.Type.navigationBars()) && !insets.isVisible(WindowInsetsCompat.Type.ime())) {
+                v.removeCallbacks(rehide)
+                v.postDelayed(rehide, 300)
+            }
+            androidx.core.view.ViewCompat.onApplyWindowInsets(v, insets)
         }
         touchMode = TouchMode.entries.getOrElse(prefs.getInt("touchMode", 0)) { TouchMode.POINTER }
         knownHosts = KnownHosts.load(this)
@@ -214,9 +221,31 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    private val rehide = Runnable { hideSystemBars() }
+
+    /** Full screen: the status and navigation bars only on a swipe from the edge, for a moment. */
+    private fun hideSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideSystemBars()
+        // A hardware keyboard came: Android's keyboard and its bar go (see SoftKeyboard).
+        if (SoftKeyboard.hardware(this)) currentFocus?.let { SoftKeyboard.requested = true; SoftKeyboard.reset(it) }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) connection?.releaseAllKeys()
+        if (!hasFocus) connection?.releaseAllKeys() else hideSystemBars()
     }
 
     override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {

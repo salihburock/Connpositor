@@ -11,7 +11,6 @@ import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import dev.connpositor.protocol.Message
 import dev.connpositor.protocol.PointerAction
@@ -251,12 +250,9 @@ abstract class RemoteWindowView(
         if (gainFocus) KeyboardFocus.wid = wid
     }
 
-    fun showKeyboard() {
-        requestFocus()
-        context.getSystemService(InputMethodManager::class.java).showSoftInput(this, 0)
-    }
+    fun showKeyboard() = SoftKeyboard.show(this)
 
-    override fun onCheckIsTextEditor() = true
+    override fun onCheckIsTextEditor() = SoftKeyboard.editor(context)
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
@@ -288,8 +284,9 @@ abstract class RemoteWindowView(
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
         if (KeyRepeats.drop(event)) return true
         KeyTrace.note("preime", event)
-        // Keys that are not text skip the input method (see skipsInputMethod).
-        if (event.skipsInputMethod() && KeyMap.evdev(event) != null) {
+        // Keys that are not text skip the input method (see skipsInputMethod), and so does every
+        // key of a hardware keyboard (SoftKeyboard.bypassesInputMethod).
+        if ((event.skipsInputMethod() || SoftKeyboard.bypassesInputMethod(context, event)) && KeyMap.evdev(event) != null) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
                 KeyEvent.ACTION_UP -> onKeyUp(event.keyCode, event)
@@ -299,15 +296,23 @@ abstract class RemoteWindowView(
         return super.dispatchKeyEventPreIme(event)
     }
 
+    /** Text keys already pressed and released on the laptop (see [SoftKeyboard.typesText]). */
+    private val tapped = HashSet<Int>()
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyDown(keyCode, event)
         val code = KeyMap.evdev(event) ?: return super.onKeyDown(keyCode, event)
         conn.send(Message.Key(wid, code, true))
+        if (SoftKeyboard.typesText(event)) {
+            conn.send(Message.Key(wid, code, false))
+            tapped += keyCode
+        }
         return true
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyUp(keyCode, event)
+        if (tapped.remove(keyCode)) return true
         val code = KeyMap.evdev(event) ?: return super.onKeyUp(keyCode, event)
         conn.send(Message.Key(wid, code, false))
         return true

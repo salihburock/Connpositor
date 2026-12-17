@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -134,6 +135,7 @@ class ConnpositorMenuState(
     val onOpenApps: () -> Unit,
     val penTablet: Boolean = true,
     val onPenTabletChange: (Boolean) -> Unit = {},
+    val onOpenUsb: () -> Unit = {},
 )
 
 /**
@@ -153,6 +155,7 @@ fun ConnpositorMenu(conn: HostConnection, m: ConnpositorMenuState, full: Boolean
                 m.onPenTabletChange(!m.penTablet)
             }
             MenuEntry("Sidebars and game controller…") { open = false; m.onOpenSidebars() }
+            MenuEntry("USB devices…") { open = false; m.onOpenUsb() }
             if (full) {
                 MenuEntry("Applications…") { open = false; m.onOpenApps() }
                 MenuEntry(if (m.touchMode == TouchMode.POINTER) "Touch works like a touchpad: switch to direct" else "Touch is direct: switch to touchpad") {
@@ -190,7 +193,7 @@ fun Panel(
     val panel by conn.panel.collectAsState()
     val groups = taskGroups(windows, panel?.launchers ?: emptyList())
     Row(
-        Modifier.fillMaxWidth().height(PANEL_HEIGHT).background(BreezeDark.window).padding(horizontal = 4.dp),
+        Modifier.fillMaxWidth().height(PANEL_HEIGHT).background(BreezeDark.window).padding(horizontal = 4.dp).testTag("taskbar"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {

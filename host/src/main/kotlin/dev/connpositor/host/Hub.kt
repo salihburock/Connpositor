@@ -112,6 +112,8 @@ class Hub(initial: Config) : KWinListener {
     val shell = ShellService(this)
     /** The laptop's sound, for devices that play it. */
     val audioStream = AudioStreamService()
+    /** USB devices plugged into the devices, attached here. */
+    val usb = UsbService(initial.usbHelper)
     /** KWin's window operations state, for the tablet's window menus. */
     val windowState = WindowsTopic(this)
 
@@ -519,6 +521,7 @@ class Hub(initial: Config) : KWinListener {
     fun clientGone(c: ClientConnection) {
         clients -= c
         audioStream.stop(c)
+        usb.clientGone(c)
         for (wid in c.subscriptions.toList()) unsubscribe(c, wid)
         // Nothing may stay pressed: a drag, a held sidebar modifier, the game controller.
         input.reset()

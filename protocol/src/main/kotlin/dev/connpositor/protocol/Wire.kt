@@ -146,6 +146,10 @@ object Wire {
                 o.writeFloat(msg.scrollX); o.writeFloat(msg.scrollY)
             }
             is Message.ShellAction -> { o.str(msg.topic); o.str(msg.action); o.str(msg.json) }
+            is Message.UsbShare -> { o.writeInt(msg.id); o.writeShort(msg.vendorId); o.writeShort(msg.productId); o.writeByte(msg.speed); o.str(msg.name) }
+            is Message.UsbData -> { o.writeInt(msg.id); o.bytes(msg.data) }
+            is Message.UsbClosed -> { o.writeInt(msg.id); o.str(msg.reason) }
+            is Message.UsbStatus -> { o.writeInt(msg.id); o.str(msg.text) }
             is Message.Unknown -> throw IOException("cannot send a message of unknown type ${msg.type}")
             is Message.Pen -> {
                 o.writeInt(msg.wid); o.writeFloat(msg.x); o.writeFloat(msg.y); o.writeFloat(msg.pressure)
@@ -256,6 +260,10 @@ object Wire {
         101 -> Message.AudioStream(i.readBoolean(), i.readBoolean())
         102 -> Message.ScreenPointer(PointerAction.entries[i.readUnsignedByte()], i.readFloat(), i.readFloat(), i.readInt(), i.readFloat(), i.readFloat())
         100 -> Message.ShellAction(i.str(), i.str(), i.str())
+        103 -> Message.UsbShare(i.readInt(), i.readUnsignedShort(), i.readUnsignedShort(), i.readUnsignedByte(), i.str())
+        104 -> Message.UsbData(i.readInt(), i.bytes())
+        105 -> Message.UsbClosed(i.readInt(), i.str())
+        106 -> Message.UsbStatus(i.readInt(), i.str())
         97 -> Message.TrayActivate(i.str(), i.readUnsignedByte())
         98 -> Message.TrayMenuRequest(i.str(), i.readInt())
         99 -> Message.TrayMenuClick(i.str(), i.readInt())
